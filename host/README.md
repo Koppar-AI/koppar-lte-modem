@@ -6,7 +6,7 @@ macOS, **Koppar Phone** puts all of it in the menu bar.
 
 ## Install
 
-From the [releases](https://github.com/Koppar-AI/koppar-lte-modem/releases) page:
+The Mac downloads need macOS 14 (Sonoma) or later. From the [releases](https://github.com/Koppar-AI/koppar-lte-modem/releases) page:
 
 | You have | Download | Then |
 |---|---|---|

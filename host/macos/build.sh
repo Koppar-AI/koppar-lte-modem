@@ -7,18 +7,20 @@
 #   KOPPAR_CLI            else: the koppar-lte-modem command the app runs (a path on this computer)
 #   KOPPAR_VERSION        version shown in About (default 0.1.0)
 #   KOPPAR_ARCH           arm64 or x86_64 (default: this Mac's)
+#   KOPPAR_MACOS_MIN      the oldest macOS it runs on (default 14.0: numpy needs it)
 #   KOPPAR_SIGN_IDENTITY  "Developer ID Application: ..." to sign for distribution
 #                         (hardened runtime); default "-" signs ad hoc, for this Mac
 set -eu
 cd "$(dirname "$0")"
 VERSION="${KOPPAR_VERSION:-0.1.0}"
 ARCH="${KOPPAR_ARCH:-$(uname -m)}"
+MACOS_MIN="${KOPPAR_MACOS_MIN:-14.0}"
 IDENTITY="${KOPPAR_SIGN_IDENTITY:--}"
 APP="build/Koppar Phone.app"
 rm -rf "$APP" build/AppIcon.iconset
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build/AppIcon.iconset
 
-xcrun swiftc -O -swift-version 5 -parse-as-library -target "$ARCH-apple-macos13.0" \
+xcrun swiftc -O -swift-version 5 -parse-as-library -target "$ARCH-apple-macos$MACOS_MIN" \
     Koppar/main.swift -o "$APP/Contents/MacOS/Koppar"
 
 # The icon, from icon.svg (needs rsvg-convert: brew install librsvg).
@@ -35,6 +37,7 @@ else
     CLI="${KOPPAR_CLI:-$(cd .. && pwd)/.venv/bin/koppar-lte-modem}"
 fi
 sed -e "s#@KOPPAR_CLI@#$CLI#" -e "s#<string>0.1.0</string>#<string>$VERSION</string>#" \
+    -e "s#@KOPPAR_MACOS_MIN@#$MACOS_MIN#" \
     Koppar/Info.plist > "$APP/Contents/Info.plist"
 
 # Sign every binary inside first (the embedded CLI), then the app.
