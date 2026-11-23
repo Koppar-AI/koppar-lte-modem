@@ -53,6 +53,49 @@ def split_fields(s: str) -> list[str]:
     return out
 
 
+def adn_number(record_hex: str) -> str | None:
+    """The number in a SIM dialling-number record (ADN format, 3GPP TS 31.102
+    4.4.2.3, used by EF_MBDN and CPHS): an optional name, then the BCD length,
+    TON/NPI, 10 BCD bytes, CCP and extension."""
+    try:
+        b = bytes.fromhex(record_hex)
+    except ValueError:
+        return None
+    if len(b) < 14:
+        return None
+    tail = b[-14:]
+    n = tail[0]
+    if n in (0, 0xFF) or n > 11:
+        return None
+    digits = []
+    for byte in tail[2:1 + n]:
+        for nib in (byte & 0x0F, byte >> 4):
+            if nib == 0x0F:
+                break
+            digits.append("0123456789*#,"[nib] if nib <= 0x0C else "")
+    num = "".join(digits)
+    if not num:
+        return None
+    return ("+" if (tail[1] >> 4) & 0x07 == 1 else "") + num
+
+
+def _fcp_record_length(fcp_hex: str) -> int | None:
+    """Record length from a SIM file's FCP template (TS 102 221 11.1.1.3: tag 82)."""
+    try:
+        b = bytes.fromhex(fcp_hex)
+    except ValueError:
+        return None
+    if len(b) < 2 or b[0] != 0x62:
+        return None
+    i = 2
+    while i + 2 <= len(b):
+        tag, ln = b[i], b[i + 1]
+        if tag == 0x82 and ln >= 4:
+            return int.from_bytes(b[i + 4:i + 6], "big")
+        i += 2 + ln
+    return None
+
+
 def ucs2_decode(s: str) -> str:
     s = s.strip()
     if s and len(s) % 4 == 0 and re.fullmatch(r"[0-9A-Fa-f]+", s):
@@ -289,6 +332,30 @@ class Modem:
         except ATError:
             d["number"] = None
         return d
+
+    def mailbox_number(self) -> str | None:
+        """The voicemail number the operator put on the SIM, if any: the module's
+        +CSVM, then the USIM mailbox file (EF_MBDN), then the older CPHS one. Many
+        cards (SFR's among them) carry none."""
+        try:
+            f = split_fields(self._value("AT+CSVM?", "+CSVM") or "")
+            if len(f) > 1 and f[0] == "1" and f[1]:
+                return f[1]
+        except ATError:
+            pass
+        for fid, path in ((0x6FC7, "3F007FFF"), (0x6F17, "3F007F20")):
+            try:
+                head = split_fields(self._value(f'AT+CRSM=192,{fid},0,0,0,,"{path}"', "+CRSM") or "")
+                size = _fcp_record_length(head[2]) if len(head) > 2 and head[0] == "144" else None
+                if not size:
+                    continue
+                rec = split_fields(self._value(f'AT+CRSM=178,{fid},1,4,{size},,"{path}"', "+CRSM") or "")
+                num = adn_number(rec[2]) if len(rec) > 2 and rec[0] == "144" else None
+                if num:
+                    return num
+            except ATError:
+                continue
+        return None
 
     def sim(self) -> str:
         try:

@@ -42,18 +42,57 @@ async function blobOf(path) {
   if (!res.ok) throw new ApiError(res.status === 404 ? "not found" : `HTTP ${res.status}`);
   return res.blob();
 }
-// A play button that fetches the audio (with the session) and becomes a player.
-function player(path, title) {
-  const btn = h("button", { class: "btn sm", title: title || "Play" }, icon("play"), "Play");
+// A compact player: a Play button that, once started, shows pause, a thin
+// progress bar (click to seek) and the time. One recording plays at a time, and
+// it keeps playing when the page redraws (the new widget picks it up).
+const PLAYING = { path: null, audio: null, url: null };
+function syncPlayers() { document.querySelectorAll(".playr").forEach(el => el._sync && el._sync()); }
+async function startPlaying(path) {
+  if (PLAYING.audio) { PLAYING.audio.pause(); URL.revokeObjectURL(PLAYING.url); }
+  PLAYING.path = path; PLAYING.audio = null;
+  syncPlayers();
+  const url = URL.createObjectURL(await blobOf(path));
+  if (PLAYING.path !== path) { URL.revokeObjectURL(url); return; }   // another one was started meanwhile
+  const a = new Audio(url);
+  for (const ev of ["play", "pause", "timeupdate", "loadedmetadata", "ended"]) a.addEventListener(ev, syncPlayers);
+  Object.assign(PLAYING, { audio: a, url });
+  await a.play();
+}
+// `compact`: an icon-only button, and the bar and time go in `box.line` for the
+// caller to place (the call log puts it on a row of its own under the call).
+function player(path, title, compact = false) {
+  const btn = h("button", { class: "btn sm" + (compact ? " ghost" : ""), title: title || "Play" });
+  const fill = h("i");
+  const bar = h("span", { class: "playr-bar", title: "Jump to" }, fill);
+  const time = h("span", { class: "playr-time" });
+  const line = h("span", { class: "playr-line" }, bar, time);
+  const box = h("span", { class: "playr" }, btn, compact ? null : line);
+  box.line = line;
+  box._sync = () => {
+    const mine = PLAYING.path === path, a = mine ? PLAYING.audio : null;
+    const on = a && !a.paused;
+    box.classList.toggle("open", mine);
+    line.classList.toggle("open", mine);
+    if (compact) { const tr = line.closest("tr"); if (tr) tr.hidden = !mine; }
+    btn.replaceChildren(icon(on ? "pause" : "play"), mine || compact ? "" : "Play");
+    btn.setAttribute("aria-label", on ? "Pause" : "Play");
+    const d = a && isFinite(a.duration) ? a.duration : 0, t = a ? a.currentTime : 0;
+    fill.style.width = d ? `${(100 * t / d).toFixed(1)}%` : "0";
+    time.textContent = mine ? `${fmtDur(t)} / ${d ? fmtDur(d) : "…"}` : "";
+  };
   btn.addEventListener("click", async () => {
-    btn.disabled = true;
-    try {
-      const a = h("audio", { class: "player", controls: true, autoplay: true, title: title || "" });
-      a.src = URL.createObjectURL(await blobOf(path));
-      btn.replaceWith(a);
-    } catch (e) { toast(e.message, true); btn.disabled = false; }
+    const a = PLAYING.path === path ? PLAYING.audio : null;
+    if (a) { a.paused ? a.play() : a.pause(); return; }
+    try { await startPlaying(path); } catch (e) { toast(e.message, true); PLAYING.path = null; syncPlayers(); }
   });
-  return btn;
+  bar.addEventListener("click", e => {
+    const a = PLAYING.path === path ? PLAYING.audio : null;
+    if (!a || !isFinite(a.duration)) return;
+    const r = bar.getBoundingClientRect();
+    a.currentTime = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * a.duration;
+  });
+  box._sync();
+  return box;
 }
 async function download(path, name) {
   try {
@@ -110,6 +149,7 @@ const ICONS = {
   user: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M4 21a8 8 0 0 1 16 0",
   vm: "M6.5 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM17.5 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM6.5 15.5h11",
   play: "M8 5v14l11-7z",
+  pause: "M8 5v14M16 5v14",
   trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13",
 };
 function icon(name) {
@@ -183,6 +223,7 @@ function describe(ev) {
     case "module_off": return "Module switched off";
     case "modem_disconnected": return "Modem left USB";
     case "board_disconnected": return "Board unplugged";
+    case "mac_audio_stats": return `Mac audio stopped: ${d.down_underruns + d.up_underruns ? `${d.down_underruns} gaps from the call, ${d.up_underruns} to it` : "no gaps"}`;
     case "module_switched_off": return `Modem switched off cleanly in ${d.seconds} s: safe to unplug`;
     case "daemon_error": return `Daemon: ${d.message}`;
     case "ussd": return `USSD (${d.status}): ${d.text}`;
@@ -504,22 +545,27 @@ function calls() {
             onclick: () => { S.dial = S.dial.slice(0, -1); display.value = S.dial; display.focus(); } }, icon("del"))),
         keypad(k => { S.dial += k; display.value = S.dial; }),
         h("button", { class: "btn good dial-call", onclick: () => dial(S.dial) }, icon("phone"), "Call")),
-      h("section", { class: "card", style: { padding: "0", overflow: "hidden" } },
+      h("section", { class: "card", style: { padding: "0", overflowX: "auto" } },
         h("div", { style: { padding: "14px 16px 8px" } }, h("h2", { text: "Call log" })),
         S.calls.length ? h("table", { class: "t" },
-          h("thead", {}, h("tr", {}, ["", "Who", "When", "Length", ""].map(t => h("th", { text: t })))),
-          h("tbody", {}, S.calls.map(c => {
+          h("thead", {}, h("tr", {}, ["", "Who", "When", ""].map(t => h("th", { text: t })))),
+          h("tbody", {}, S.calls.flatMap(c => {
             const missed = c.direction === "in" && !c.answered;
             const len = c.answered && c.ended ? fmtDur((new Date(c.ended) - new Date(c.answered)) / 1000) : missed ? "missed" : "–";
-            return h("tr", {},
+            const rec = c.recording ? player(`/api/calls/${c.id}/recording`, "Play the recording", true) : null;
+            const row = h("tr", { class: rec ? "has-line" : "" },
               h("td", { class: "dir" + (missed ? " missed" : ""), title: c.direction === "in" ? "incoming" : "outgoing", text: c.direction === "in" ? "↙" : "↗" }),
               h("td", {}, h("div", { text: c.name || c.number || "Unknown" }), c.name ? h("div", { class: "faint small mono", text: c.number }) : null),
-              h("td", { class: "muted", text: fmtTime(c.started, true) }),
-              h("td", { class: missed ? "muted" : "", text: len }),
-              h("td", {}, h("div", { class: "row" },
-                c.recording ? player(`/api/calls/${c.id}/recording`, "Recording of this call") : null,
+              h("td", { class: "nowrap" }, h("div", { class: "muted", text: fmtTime(c.started, true) }),
+                h("div", { class: "faint small", text: len, title: missed ? "" : "length" })),
+              h("td", { class: "actions" }, h("div", { class: "row tight" },
+                rec,
                 c.number ? h("button", { class: "btn sm ghost", onclick: () => dial(c.number), title: "Call back" }, icon("phone")) : null,
                 c.number ? h("button", { class: "btn sm ghost", onclick: () => go("messages", c.number), title: "Text" }, icon("msg")) : null)));
+            if (!rec) return [row];
+            const under = h("tr", { class: "play-row", hidden: PLAYING.path !== `/api/calls/${c.id}/recording` }, h("td"), h("td", { colspan: 3 }, rec.line));
+            queueMicrotask(() => rec._sync());
+            return [row, under];
           }))) : h("div", { class: "empty", text: "No calls yet." }))));
 }
 async function dial(number) {
@@ -609,7 +655,7 @@ function voicemail() {
   const greetText = h("textarea", { class: "input", rows: "3", value: vm.greeting_text || "", "aria-label": "Greeting" });
   const after = h("input", { class: "input", type: "number", min: "5", max: "60", value: vm.answer_after ?? 15, style: { width: "110px" }, "aria-label": "Answer after seconds" });
   const maxLen = h("input", { class: "input", type: "number", min: "15", max: "600", value: vm.max_seconds ?? 120, style: { width: "110px" }, "aria-label": "Longest message in seconds" });
-  const opNumber = h("input", { class: "input", value: s.voicemail_number || "", placeholder: st.voicemail_number || "found from call forwarding", inputmode: "tel", "aria-label": "Operator voicemail number" });
+  const opNumber = h("input", { class: "input", value: s.voicemail_number || "", placeholder: st.voicemail_number || "the number you call to listen", inputmode: "tel", "aria-label": "Operator voicemail number" });
   const greetPlayer = player("/api/voicemail/greeting", "Your greeting");
   return h("div", {},
     h("h1", { text: "Voicemail" }),
@@ -649,7 +695,12 @@ function voicemail() {
             op ? h("span", { class: "faint small", text: "· " + fmtTime(op.time, true) }) : null),
           h("button", { class: "btn", disabled: !st.voicemail_number, onclick: () => act(() => POST("/api/voicemail/call"), r => `Calling ${r.number}`).then(() => setTimeout(refreshState, 600)) }, icon("phone"), "Listen (call voicemail)"),
           h("label", { class: "field" }, "Voicemail number", h("div", { class: "row" }, opNumber,
-            h("button", { class: "btn sm", onclick: async () => { const r = await act(() => POST("/api/settings", { voicemail_number: opNumber.value.replace(/[\s.()-]/g, "") }), "Saved"); if (r) { S.settings = r; await refreshState(); renderView(); } } }, "Save")))))));
+            h("button", { class: "btn sm", onclick: async () => { const r = await act(() => POST("/api/settings", { voicemail_number: opNumber.value.replace(/[\s.()-]/g, "") }), "Saved"); if (r) { S.settings = r; await refreshState(); renderView(); } } }, "Save"))),
+          h("div", { class: "faint small", text: {
+            setting: "Your number, set here. Clear it and save to go back to the automatic one.",
+            sim: "From your SIM: your operator put it there.",
+            operator: `${st.network && st.network.operator ? st.network.operator + "'s" : "Your operator's"} usual number. If it's wrong, type the right one here.`,
+          }[st.voicemail_number_from] || "Not known for your operator: type the number you call to listen to your messages." })))));
 }
 
 // ---- events ------------------------------------------------------------------

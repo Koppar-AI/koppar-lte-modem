@@ -82,8 +82,8 @@ static void cmd_status(void) {
     out("audio=%s spk=%s mic=%s volume_db=%d muted=%d", audio_mode_name(audio_get_mode()),
         audio_spk_streaming() ? "streaming" : "idle", audio_mic_streaming() ? "streaming" : "idle",
         audio_spk_volume_db(), audio_spk_muted());
-    out("ul_underruns=%lu ul_slips=%lu dl_overruns=%lu", (unsigned long)st.ul_underruns,
-        (unsigned long)st.ul_slips, (unsigned long)st.dl_overruns);
+    out("ul_underruns=%lu ul_slips=%lu dl_overruns=%lu pcm_drops=%lu", (unsigned long)st.ul_underruns,
+        (unsigned long)st.ul_slips, (unsigned long)st.dl_overruns, (unsigned long)st.active_drops);
     out("led_net=%s led_ring=%s led_call=%s", led_mode_name(led_get_mode(LED_NET)),
         led_mode_name(led_get_mode(LED_RING)), led_mode_name(led_get_mode(LED_CALL)));
     out("autopower=%d reset=%s uptime_s=%lu loops=%lu", cfg.autopower, reset_reason(),

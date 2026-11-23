@@ -104,7 +104,7 @@ def seed(d: Daemon) -> None:
     d.network = {"state": "home", "registered": True, "operator": "Telia", "tech": "LTE", "band": "LTE BAND 3"}
     d.last_signal = {"tech": "LTE", "operator": "Telia", "band": "LTE BAND 3", "state": "home",
                      "rssi": -71, "rsrp": -99, "rsrq": -9, "sinr": 14.2, "bars": 3}
-    d.voicemail_number_found = "+447700900900"
+    s.set_settings({"voicemail_number": "+447700900900"})
     for ev in [("ready", {"sim": "READY", "imei": "350000000000001", "revision": "EC25EUXGAR08A08M1G"}),
                ("network", {"state": "home", "operator": "Telia", "tech": "LTE", "band": "LTE BAND 3", "rssi_dbm": -71}),
                ("sms", {"index": 4, "parts": [4], "number": "+447700900101", "sent": iso(now), "text": "Home. Calling you in 5."}),

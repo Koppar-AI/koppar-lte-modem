@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -252,3 +253,24 @@ def test_recordings_play_only_from_the_data_folder(daemon, tmp_path):
     outside.write_bytes(b"no")
     d.store.call_update(cid, recording=str(outside))
     assert call(d, "GET", f"/api/calls/{cid}/recording")[0] == 404
+
+
+def test_recording_survives_hanging_up_from_the_app(daemon):
+    # Hang up in the app stopped the Mac audio (saving the recording) before "call
+    # ended" arrived, and the saved file was never linked to the call.
+    import threading
+    import numpy as np
+    from koppar_lte_modem.daemon_ui import _Recorder
+    from koppar_lte_modem.store import data_dir
+
+    d, fake = daemon
+    fake.calls = [(1, 1, 0, "+447700900123")]
+    d.emit("incoming_call", number="+447700900123")
+    d.emit("call_state", index=1, direction="in", state="active", number="+447700900123", voice=True)
+    d._recorder = _Recorder(data_dir() / "recordings" / "t.wav", 8000)
+    d._recorder.tap("down", np.full(8000, 0.1, np.float32))
+    d._bridge_stop = threading.Event()
+    d.ui_hangup()                                       # the app's Hang up
+    d.emit("call_ended", index=1, number="+447700900123", direction="in")
+    rec = d.store.calls()[0]["recording"]
+    assert rec and rec.endswith("t.wav") and os.path.exists(rec)

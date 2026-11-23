@@ -79,7 +79,8 @@ class Board:
         if not self._lock.acquire(timeout=0.05):
             return
         try:
-            self._s.timeout = max(timeout, 0.01)
+            # Setting the timeout reconfigures the port: it fails too when the board has gone.
+            self._io(lambda: setattr(self._s, "timeout", max(timeout, 0.01)))
             while True:
                 raw = self._io(self._s.readline)
                 if not raw:
@@ -87,7 +88,7 @@ class Board:
                 line = raw.decode("utf-8", "replace").strip()
                 if line.startswith("! "):
                     self._event(line[2:])
-                self._s.timeout = 0.01
+                self._io(lambda: setattr(self._s, "timeout", 0.01))
         finally:
             try:
                 self._s.timeout = 0.1

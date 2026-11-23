@@ -8,6 +8,7 @@ typedef struct {
     uint32_t dl_overruns;   // downlink samples dropped: ring full (USB side not reading)
     uint32_t ul_underruns;  // uplink frames with no sample ready (sent silence or repeat)
     uint32_t ul_slips;      // uplink drift corrections (dropped or repeated samples)
+    uint32_t active_drops;  // times call audio was judged stopped while frames kept coming
 } pcm_stats_t;
 
 void pcm_init(void);

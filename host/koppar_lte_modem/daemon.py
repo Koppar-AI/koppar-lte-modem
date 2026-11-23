@@ -172,7 +172,10 @@ class Daemon(UIMixin, VoicemailMixin):
         except ATError:
             pass
         self.sim_state, self.module_info = sim, info
-        self.find_voicemail_number()
+        try:
+            self.sim_mailbox = m.mailbox_number() if sim == "READY" else None
+        except ATError:
+            self.sim_mailbox = None
         if sim == "READY" and not m.store_texts_on_sim():
             log.info("texts stay in the module's memory: the SIM has no room for them")
         self.emit("ready", sim=sim, imei=info.get("imei"), revision=info.get("revision"), via=self.at.transport.name)

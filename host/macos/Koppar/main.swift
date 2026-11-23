@@ -822,7 +822,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Before the Mac powers off (and USB power with it), shut the modem down cleanly,
-        // so its file system isn't cut mid-write. A plain Quit leaves the modem as it is.
+        // so its file system isn't cut mid-write. A plain Quit leaves the modem as it is,
+        // but asks first during a call: quitting stops the call's audio on this Mac.
+        if !systemPoweringOff, let call = Model.shared.call {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = call.state == "incoming" ? "A call is ringing" : "A call is in progress"
+            alert.informativeText = "If you quit Koppar Phone, the call loses its audio on this Mac, and you can't answer or hang up until you open the app again."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Quit Anyway")
+            if alert.runModal() != .alertSecondButtonReturn { return .terminateCancel }
+        }
         guard systemPoweringOff, Model.shared.board, !Model.shared.moduleOff else { return .terminateNow }
         Task { @MainActor in
             _ = try? await API.call("/api/module/off", "POST", [:], timeout: 40)

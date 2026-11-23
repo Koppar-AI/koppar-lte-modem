@@ -44,6 +44,28 @@ NEIGHBOUR_FIELDS = {"LTE": ["kind", "rat", "earfcn", "pci", "rsrq", "rsrp", "rss
 COPS_STAT = {"0": "unknown", "1": "available", "2": "current", "3": "forbidden"}
 COPS_ACT = {"0": "GSM", "2": "UTRAN", "3": "GSM/EGPRS", "4": "HSDPA", "5": "HSUPA", "6": "HSPA", "7": "LTE"}
 
+# Numbers to call to listen to your voicemail, by home network (MCC+MNC, from
+# the IMSI), for SIMs that don't carry one. France from the operators' own help
+# pages; the rest from Android's per-operator defaults (config_default_vm_number
+# in CyanogenMod/LineageOS overlays, Apache-2.0).
+VOICEMAIL_LISTEN = {
+    "20801": "888",             # Orange (France)
+    "20810": "123",             # SFR
+    "20815": "666",             # Free
+    "20820": "660",             # Bouygues Telecom
+    "23402": "901",             # O2 (UK)
+    "23410": "901",             # O2 (UK)
+    "23411": "901",             # O2 (UK)
+    "23415": "121",             # Vodafone (UK)
+    "26202": "5500",            # Vodafone (Germany)
+    "22210": "42020",           # Vodafone (Italy)
+    "20404": "+31654501233",    # Vodafone (Netherlands)
+    "26801": "123",             # Vodafone (Portugal)
+    "26806": "200",             # MEO (Portugal)
+    "23201": "66477",           # A1 (Austria)
+    "27602": "135",             # Vodafone (Albania)
+}
+
 
 class _Recorder:
     """Both sides of a bridged call, mixed to one mono WAV when it stops."""
@@ -89,6 +111,7 @@ class UIMixin:
         self._tl = threading.local()
         self.sim_state: str | None = None
         self.module_info: dict = {}
+        self.sim_mailbox: str | None = None    # the voicemail number on the SIM, if any
         self.last_signal: dict | None = None
         self.call_id: int | None = None
         self.call_answered = False
@@ -100,7 +123,6 @@ class UIMixin:
         self._auto_sent: list[float] = []    # times of texts sent by automations (rate limit)
         self._next_scheduled = 0.0
         self.scan_state: dict = {"state": "idle"}
-        self.voicemail_number_found: str | None = None
         self._vm_timer: threading.Timer | None = None
         self._vm_end = threading.Event()
         self.voicemail_busy = False          # Koppar Phone's voicemail has the call
@@ -312,12 +334,9 @@ class UIMixin:
         if self._vm_timer:
             self._vm_timer.cancel()
             self._vm_timer = None
-        rec = self._stop_bridge()
+        self._stop_bridge()                          # saves and links any recording
         if self.call_id is not None:
-            fields = {"ended": when}
-            if rec:
-                fields["recording"] = rec
-            self.store.call_update(self.call_id, **fields)
+            self.store.call_update(self.call_id, ended=when)
             self.call_id = None
             self.call_answered = False
         self._no_mac_audio = False
@@ -340,10 +359,7 @@ class UIMixin:
 
     def ui_bridge(self, on: bool, record: bool = False) -> dict:
         if not on:
-            rec = self._stop_bridge()
-            if rec and self.call_id is not None:
-                self.store.call_update(self.call_id, recording=rec)
-            return {"bridge": False, "recording": rec}
+            return {"bridge": False, "recording": self._stop_bridge()}
         if self._bridge_thread and self._bridge_thread.is_alive():
             if record and self._recorder is None:
                 self._recorder = self._new_recorder()
@@ -358,7 +374,11 @@ class UIMixin:
 
         def run():
             try:
-                audio.bridge(self._bridge_stop, tap=lambda d, x: self._recorder and self._recorder.tap(d, x))
+                stats = audio.bridge(self._bridge_stop, tap=lambda d, x: self._recorder and self._recorder.tap(d, x))
+                # How the jitter buffers coped: non-zero underruns mean the caller (down)
+                # or you (up) heard gaps. Shown on the Events page.
+                self.emit("mac_audio_stats", up_underruns=stats["up"]["underruns"], up_drops=stats["up"]["drops"],
+                          down_underruns=stats["down"]["underruns"], down_drops=stats["down"]["drops"])
             except Exception as e:
                 log.error("audio bridge: %s", e)
                 self.push("bridge", on=False, error=str(e))
@@ -375,6 +395,9 @@ class UIMixin:
         return _Recorder(data_dir() / "recordings" / name, rate)
 
     def _stop_bridge(self) -> str | None:
+        """Stop the Mac audio and save the recording, if any, linking it to the call.
+        Hanging up from the app stops the bridge before "call ended" arrives: the
+        recording was saved then and never linked."""
         rec = None
         if self._bridge_stop:
             self._bridge_stop.set()
@@ -388,6 +411,8 @@ class UIMixin:
             except Exception as e:
                 log.error("saving recording: %s", e)
             self._recorder = None
+            if rec and self.call_id is not None:
+                self.store.call_update(self.call_id, recording=rec)
         return rec
 
     # ---- the pop-up --------------------------------------------------------------
@@ -571,6 +596,7 @@ class UIMixin:
             "voicemail_busy": self.voicemail_busy,
             "voicemail_waiting": self.operator_voicemail(),
             "voicemail_number": self.voicemail_number(),
+            "voicemail_number_from": self.voicemail_number_and_source()[1],
             "settings": self.store.settings(),
         }
 
@@ -586,18 +612,22 @@ class VoicemailMixin:
     # -- the operator's voicemail: its number and its "message waiting" signal --
 
     def voicemail_number(self) -> str | None:
-        return (self.store.settings().get("voicemail_number") or "").strip() or self.voicemail_number_found
+        return self.voicemail_number_and_source()[0]
 
-    def find_voicemail_number(self) -> None:
-        """Unanswered calls are forwarded to the operator's voicemail: that's its number."""
-        try:
-            for l in self._as("daemon", self.modem.at, "AT+CCFC=2,2", 20):
-                if l.startswith("+CCFC:"):
-                    f = split_fields(l[6:])
-                    if len(f) > 2 and f[0] == "1" and f[2]:
-                        self.voicemail_number_found = f[2]
-        except ATError:
-            pass
+    def voicemail_number_and_source(self) -> tuple[str | None, str | None]:
+        """The number to call to listen to the operator's voicemail, and where it came
+        from: "setting", "sim" (the operator put it on the SIM) or "operator" (the
+        home operator's usual number, by the SIM's IMSI). Not the call-forwarding
+        number: that's where unanswered calls go to leave a message, and calling it
+        directly is refused (SFR: "user busy")."""
+        mine = (self.store.settings().get("voicemail_number") or "").strip()
+        if mine:
+            return mine, "setting"
+        if self.sim_mailbox:
+            return self.sim_mailbox, "sim"
+        imsi = str((self.module_info or {}).get("imsi") or "")
+        known = VOICEMAIL_LISTEN.get(imsi[:5]) or VOICEMAIL_LISTEN.get(imsi[:6])
+        return (known, "operator") if known else (None, None)
 
     def operator_voicemail(self) -> dict | None:
         ev = self.store.events(kind="voicemail_waiting", limit=1)

@@ -227,3 +227,14 @@ def test_daemon_survives_the_board_being_unplugged(monkeypatch, tmp_path):
     monkeypatch.setattr(d, "_serve", lambda: None)
     d.run()                                         # returns instead of raising
     assert events == ["board_disconnected"] and len(made) == 2
+
+
+def test_sim_mailbox_record_decoding():
+    # The voicemail number on a SIM (EF_MBDN): a wrong decode dials a wrong number.
+    from koppar_lte_modem.modem import _fcp_record_length, adn_number
+
+    name = "564D"                                                      # "VM"
+    assert adn_number(name + "04" + "91" + "9421F3" + "FF" * 7 + "FFFF") == "+49123"   # international
+    assert adn_number("0381" + "21F3" + "FF" * 8 + "FFFF") == "123"                    # national, no name
+    assert adn_number("FF" * 16) is None                                              # empty record
+    assert _fcp_record_length("621E820542210020018302 6FC7".replace(" ", "")) == 32

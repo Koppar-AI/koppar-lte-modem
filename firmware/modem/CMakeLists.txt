@@ -19,7 +19,7 @@ pico_sdk_init()
 
 # Must match the module's AT+QDAI <sample> field (0 = 8 kHz, 1 = 16 kHz).
 set(KOPPAR_SAMPLE_RATE 8000 CACHE STRING "Call audio sample rate, 8000 or 16000")
-set(KOPPAR_FW_VERSION "0.2.1")
+set(KOPPAR_FW_VERSION "0.2.2")
 
 add_executable(koppar_modem
     src/main.c
