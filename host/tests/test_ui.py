@@ -274,3 +274,25 @@ def test_recording_survives_hanging_up_from_the_app(daemon):
     d.emit("call_ended", index=1, number="+447700900123", direction="in")
     rec = d.store.calls()[0]["recording"]
     assert rec and rec.endswith("t.wav") and os.path.exists(rec)
+
+
+def test_data_api(daemon, monkeypatch):
+    from koppar_lte_modem import net
+
+    d, fake = daemon
+    fake_iface = {"name": "en11", "driver": "AppleUserECM", "link": "active", "ipv4": "192.168.225.26",
+                  "ipv6": None, "gateway": "192.168.225.1", "dns": ["192.168.225.1"],
+                  "is_default_route": True, "default_interface": "en11"}
+    monkeypatch.setattr(net, "find_interface", lambda: fake_iface if fake.usbnet == 1 else None)
+
+    assert call(d, "GET", "/api/data")[1]["state"] == "disabled"
+    assert call(d, "POST", "/api/data/enable", {"apn": 'x";AT', "restart": False})[0] == 400
+    status, r = call(d, "POST", "/api/data/enable", {"apn": "internet", "restart": False})
+    assert status == 200 and r["changed"]["reboot_needed"] is True
+    st, data = call(d, "GET", "/api/data")
+    assert st == 200 and data["state"] == "connected" and data["interface"]["name"] == "en11"
+    assert call(d, "POST", "/api/data/reset-usage", {})[0] == 200
+    assert call(d, "GET", "/api/data")[1]["usage"] == {"tx_bytes": 0, "rx_bytes": 0}
+    assert call(d, "POST", "/api/data/disable", {"restart": False})[0] == 200
+    assert call(d, "GET", "/api/data")[1]["state"] == "disabled"
+

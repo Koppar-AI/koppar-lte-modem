@@ -1,8 +1,8 @@
 # `koppar-lte-modem`: the computer side
 
-A command line, a background daemon and a Python API for the board: AT
-commands, texts, calls, call audio, events for scripts and AI agents. On
-macOS, **Koppar Phone** puts all of it in the menu bar.
+A command line, a background daemon and a Python API for the board: LTE
+internet, AT commands, texts, calls, call audio, events for scripts and AI
+agents. On macOS, **Koppar Phone** puts all of it in the menu bar.
 
 ## Install
 
@@ -74,9 +74,11 @@ koppar-lte-modem status                  # SIM, network, operator, signal
 koppar-lte-modem audio test              # sound card loopback + tone (no call needed)
 ```
 
-`koppar-lte-modem setup --apn <apn>` also switches the module to ECM: a USB network
-adapter macOS and Linux drive without extra software; the module routes and
-hands out 192.168.225.x by DHCP.
+For LTE internet, run `koppar-lte-modem data enable` (works with the carrier's
+default APN out of the box, or pass `--apn <apn>` when needed; `setup --apn <apn>`
+does the same during initial setup). It switches the module to CDC-ECM: a USB
+Ethernet adapter macOS and Linux drive natively, with the module routing and
+handing out `192.168.225.x` by DHCP. See [Internet](#internet-macos-and-linux).
 
 ## Commands
 
@@ -84,6 +86,7 @@ hands out 192.168.225.x by DHCP.
 |---|---|
 | `koppar-lte-modem status`, `info` | Board, SIM, registration, signal (RSRP/RSRQ/SINR on LTE), calls |
 | `koppar-lte-modem power on\|off\|reset\|restart` | `off` is graceful (`AT+QPOWD`): run it before unplugging |
+| `koppar-lte-modem data status\|enable\|disable\|test\|reset-usage\|install-linux` | LTE internet over USB Ethernet (CDC-ECM): status, toggle, connectivity test, usage counter, Linux udev rules |
 | `koppar-lte-modem sms send <number> <text>` | Long or non-GSM text (accents, emoji) handled: UCS2, numbered parts |
 | `koppar-lte-modem sms list [--unread]`, `read <i>`, `delete <i\|all>` | Read as PDUs: long texts come back whole (`delete` removes every part), named senders (a shop, a bank) by name |
 | `koppar-lte-modem call <number>`, `answer`, `hangup`, `calls`, `dtmf <digits>` | |
@@ -94,6 +97,31 @@ hands out 192.168.225.x by DHCP.
 | `koppar-lte-modem daemon`, `events` | See below |
 
 Add `--json` for machine-readable output.
+
+## Internet (macOS and Linux)
+
+`koppar-lte-modem data enable` switches the EC25 to CDC-ECM (`AT+QCFG="usbnet",1`),
+a standard USB Ethernet adapter driven natively on **macOS** (`AppleUserECM`,
+built in: no kext or DriverKit signing needed) and **Linux** (`cdc_ether`, built
+into the kernel). Calls, SMS and call audio keep working simultaneously on AT
+interface 2.
+
+```sh
+koppar-lte-modem data enable [--apn <apn>] [--wait]   # turn on CDC-ECM (carrier-default APN if omitted)
+koppar-lte-modem data status                          # link state, IP, interface, usage
+koppar-lte-modem data test                            # end-to-end connectivity check over LTE
+koppar-lte-modem data disable                         # turn off CDC-ECM data
+```
+
+- **macOS:** macOS creates an `EC25-EUX` network service automatically with DHCP
+  (`192.168.225.x`) and IPv6. Set whether LTE or Wi-Fi takes priority in
+  **System Settings → Network → Set Service Order**, or toggle LTE Internet from
+  Koppar Phone's menu bar or Network page.
+- **Linux:** run `sudo koppar-lte-modem data install-linux` once to install the
+  bundled udev rules (`/etc/udev/rules.d/99-koppar-lte-modem.rules`). They tell
+  ModemManager to leave Koppar's AT port alone and grant non-root access to the
+  board and modem; NetworkManager or `systemd-networkd` then configures the
+  `cdc_ether` interface via DHCP automatically.
 
 ## The daemon: events for scripts and agents
 

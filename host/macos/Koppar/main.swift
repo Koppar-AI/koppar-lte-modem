@@ -131,6 +131,13 @@ final class Model: ObservableObject {
     @Published var voicemailNew = 0
     @Published var operatorVoicemail = false
     @Published var voicemailBusy = false
+    @Published var dataState: String?
+    @Published var dataMode: String?
+    @Published var dataInterface: String?
+    @Published var dataIp: String?
+    @Published var dataApn: String?
+    @Published var dataDefaultRoute = false
+    @Published var dataSwitching = false
     @Published var keypad = false
     @Published var atLogin = SMAppService.mainApp.status == .enabled
     var callStart: Date?
@@ -147,6 +154,7 @@ final class Model: ObservableObject {
         band = net["band"] as? String
         registered = net["registered"] as? Bool ?? false
         applySignal(s["signal"] as? [String: Any] ?? [:])
+        applyData(s["data"] as? [String: Any])
         bridge = s["bridge"] as? Bool ?? false
         recording = s["recording"] as? Bool ?? false
         unread = s["unread"] as? Int ?? unread
@@ -172,6 +180,26 @@ final class Model: ObservableObject {
         rssi = g["rssi"] as? Double ?? (g["rssi"] as? Int).map(Double.init)
     }
 
+    func applyData(_ d: [String: Any]?) {
+        guard let d else {
+            dataState = nil
+            dataMode = nil
+            dataInterface = nil
+            dataIp = nil
+            dataApn = nil
+            dataDefaultRoute = false
+            return
+        }
+        dataState = d["state"] as? String
+        dataMode = d["usbnet"] as? String
+        let iface = d["interface"] as? [String: Any]
+        dataInterface = iface?["name"] as? String
+        dataIp = (iface?["ipv4"] as? String) ?? (d["carrier_ipv4"] as? String)
+        let apn = d["apn"] as? String
+        dataApn = (apn?.isEmpty == false) ? apn : nil
+        dataDefaultRoute = iface?["is_default_route"] as? Bool ?? false
+    }
+
     func refresh() async {
         do {
             if let s = try await API.call("/api/state") as? [String: Any] { apply(state: s) }
@@ -193,6 +221,7 @@ final class Model: ObservableObject {
         if ev["ui"] as? Bool == true {
             switch kind {
             case "signal": applySignal(ev)
+            case "data": applyData(ev)
             case "message", "bridge", "read", "voicemail_heard", "module_power": await refresh()
             default: break
             }
@@ -201,8 +230,33 @@ final class Model: ObservableObject {
         let refreshOn: Set = ["ring", "incoming_call", "call_state", "call_ended", "call_audio", "ready", "module_on",
                               "module_off", "network", "modem_disconnected", "sms_sent", "sms", "voicemail",
                               "voicemail_answered", "voicemail_waiting", "voicemail_failed",
-                              "board_disconnected", "module_switched_off", "daemon_error"]
+                              "board_disconnected", "module_switched_off", "daemon_error", "data_configured"]
         if refreshOn.contains(kind) { await refresh() }
+    }
+
+    func toggleData() {
+        let disabling = dataMode == "ecm"
+        dataSwitching = true
+        note = disabling
+            ? "Switching mobile internet off… the modem restarts for ~15 s."
+            : "Enabling mobile internet (USB Ethernet)… the modem restarts for ~15 s."
+        Task {
+            do {
+                let path = disabling ? "/api/data/disable" : "/api/data/enable"
+                let r = try await API.call(path, "POST", ["restart": true], timeout: 60) as? [String: Any]
+                if r?["restarted"] as? Bool == true {
+                    note = disabling
+                        ? "Modem restarting… mobile internet will be off in ~15 s."
+                        : "Modem restarting… USB Ethernet comes up in ~15 s."
+                } else {
+                    note = disabling ? "Mobile internet disabled." : "Mobile internet enabled."
+                }
+            } catch {
+                note = error.localizedDescription
+            }
+            dataSwitching = false
+            await refresh()
+        }
     }
 
     func toggleModule() {
@@ -400,6 +454,40 @@ struct PopoverView: View {
                 }
                 Spacer()
             }
+            if m.modem || m.dataState != nil {
+                HStack(spacing: 10) {
+                    Image(systemName: "network")
+                        .foregroundColor(m.dataState == "connected" ? .green : .secondary)
+                        .frame(width: 22)
+                    Button { open("network") } label: {
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text("LTE Internet").font(.system(size: 12.5, weight: .medium))
+                                if let badge = dataBadgeText {
+                                    Text(badge)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundColor(dataBadgeColor)
+                                        .padding(.horizontal, 5).padding(.vertical, 1)
+                                        .background(Capsule().fill(dataBadgeColor.opacity(0.15)))
+                                }
+                            }
+                            Text(dataSubtitle).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    Button(m.dataSwitching ? "…" : (m.dataMode == "ecm" ? "Disable" : "Enable")) {
+                        m.toggleData()
+                    }
+                    .controlSize(.small)
+                    .disabled(m.dataSwitching || !m.modem || m.call != nil)
+                    .help(m.call != nil
+                          ? "Unavailable during a call"
+                          : m.dataMode == "ecm"
+                            ? "Disable USB Ethernet (restarts the modem for ~15 s)"
+                            : "Enable USB Ethernet mobile internet (restarts the modem for ~15 s)")
+                }
+            }
             if let c = m.call {
                 HStack(spacing: 10) {
                     Avatar(name: c.who, size: 30)
@@ -495,6 +583,39 @@ struct PopoverView: View {
         if let b = m.band { parts.append(b.replacingOccurrences(of: "LTE BAND ", with: "band ")) }
         parts.append("SIM " + (m.sim ?? "–"))
         return parts.joined(separator: " · ")
+    }
+
+    var dataBadgeText: String? {
+        switch m.dataState {
+        case "connected": return m.dataDefaultRoute ? "Primary" : "Connected"
+        case "no_ip": return "Waiting…"
+        case "disabled": return "Off"
+        case "offline": return "Offline"
+        default: return nil
+        }
+    }
+
+    var dataBadgeColor: Color {
+        switch m.dataState {
+        case "connected": return m.dataDefaultRoute ? Color(copper) : .green
+        case "no_ip": return .orange
+        default: return .secondary
+        }
+    }
+
+    var dataSubtitle: String {
+        switch m.dataState {
+        case "connected":
+            return [m.dataInterface, m.dataIp, m.dataApn].compactMap { $0 }.joined(separator: " · ").ifEmpty("USB Ethernet")
+        case "no_ip":
+            return [m.dataInterface, "Waiting for IP…"].compactMap { $0 }.joined(separator: " · ")
+        case "disabled":
+            return "USB Ethernet (macOS built-in)"
+        case "offline":
+            return "Modem offline"
+        default:
+            return "USB Ethernet (macOS built-in)"
+        }
     }
 }
 

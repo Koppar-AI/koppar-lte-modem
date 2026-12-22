@@ -315,6 +315,38 @@ def _voicemail_call(d, m, q, b):
 
 # ---- network, console, device ------------------------------------------------
 
+@route("GET", "/api/data")
+def _data(d, m, q, b):
+    return d.ui_data()
+
+
+@route("POST", "/api/data/enable")
+def _data_enable(d, m, q, b):
+    return d.ui_data_enable(
+        apn=str(b.get("apn") or "").strip(),
+        pdp=str(b.get("pdp") or "IPV4V6").strip(),
+        user=str(b.get("user") or ""),
+        password=str(b.get("password") or ""),
+        auth=str(b.get("auth") or "none").strip(),
+        restart=bool(b.get("restart", True)),
+    )
+
+
+@route("POST", "/api/data/disable")
+def _data_disable(d, m, q, b):
+    return d.ui_data_disable(restart=bool(b.get("restart", True)))
+
+
+@route("POST", "/api/data/test")
+def _data_test(d, m, q, b):
+    return d.ui_data_test()
+
+
+@route("POST", "/api/data/reset-usage")
+def _data_reset_usage(d, m, q, b):
+    return d.ui_data_reset_usage()
+
+
 @route("GET", "/api/cell")
 def _cell(d, m, q, b):
     return d.ui_cell()

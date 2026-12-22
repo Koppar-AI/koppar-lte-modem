@@ -273,6 +273,7 @@ class Daemon(UIMixin, VoicemailMixin):
             self._led("net", "on" if reg.get("registered") else "auto")
         self.network = reg
         self._record_signal(reg, sig)
+        self._poll_data()
 
     # ---- socket server ---------------------------------------------------
 
@@ -380,7 +381,7 @@ class Daemon(UIMixin, VoicemailMixin):
     def _board_lost(self, announce: bool = True) -> None:
         if announce:
             self.emit("board_disconnected")
-        self.calls, self.network, self.sim_state, self.last_signal = {}, None, None, None
+        self.calls, self.network, self.sim_state, self.last_signal, self.last_data = {}, None, None, None, None
         self.announced_incoming = False
         self.module_power = "off"
         self.held_off = False                  # plugging the board back in brings the phone back
@@ -421,7 +422,7 @@ class Daemon(UIMixin, VoicemailMixin):
                 self._run_scheduled()
             if not self.stop.is_set():
                 self.emit("modem_disconnected")
-                self.calls, self.network, self.sim_state, self.last_signal = {}, None, None, None
+                self.calls, self.network, self.sim_state, self.last_signal, self.last_data = {}, None, None, None, None
                 self._led("net", "auto")
                 self._led("ring", "auto")
                 self.at.close()

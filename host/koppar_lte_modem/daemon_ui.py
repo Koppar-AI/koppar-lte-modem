@@ -22,7 +22,7 @@ from pathlib import Path
 from .at import ATError
 from .modem import split_fields, ucs2_decode
 from .store import Store, data_dir, private_dir
-from . import web
+from . import net, web
 
 log = logging.getLogger("koppar_lte_modem.daemon")
 
@@ -113,6 +113,7 @@ class UIMixin:
         self.module_info: dict = {}
         self.sim_mailbox: str | None = None    # the voicemail number on the SIM, if any
         self.last_signal: dict | None = None
+        self.last_data: dict | None = None
         self.call_id: int | None = None
         self.call_answered = False
         self._no_mac_audio = False           # "answer without the Mac's audio" for this call
@@ -438,6 +439,99 @@ class UIMixin:
             log.warning("signal store: %s", e)
         self.push("signal", **s)
 
+    # ---- data (LTE internet / CDC-ECM) ------------------------------------------
+
+    @staticmethod
+    def _data_key(d: dict | None) -> tuple | None:
+        if d is None:
+            return None
+        iface = d.get("interface") or {}
+        return (d.get("state"), d.get("usbnet"), d.get("apn"),
+                iface.get("name"), iface.get("ipv4"), iface.get("is_default_route"))
+
+    def _poll_data(self) -> dict:
+        modem_data = None
+        connected = bool(self.at and self.at.alive and self.modem)
+        if connected:
+            try:
+                modem_data = self._as("poll", self.modem.data_status)
+            except ATError:
+                pass
+        iface = net.find_interface()
+        d = net.summarize_data(
+            modem_data,
+            iface,
+            modem_connected=bool(self.at and self.at.alive),
+            registered=bool((self.network or {}).get("registered")),
+        )
+        if self._data_key(d) != self._data_key(self.last_data):
+            self.push("data", **d)
+        self.last_data = d
+        return d
+
+    def ui_data(self) -> dict:
+        modem_data = None
+        if self.at and self.at.alive and self.modem:
+            try:
+                modem_data = self.modem_call(lambda m: m.data_status())
+            except ATError:
+                pass
+        d = net.summarize_data(
+            modem_data,
+            net.find_interface(),
+            modem_connected=bool(self.at and self.at.alive),
+            registered=bool((self.network or {}).get("registered")),
+        )
+        self.last_data = d
+        return d
+
+    def ui_data_enable(self, apn: str = "", pdp: str = "IPV4V6", user: str = "", password: str = "",
+                       auth: str = "none", restart: bool = True) -> dict:
+        try:
+            changed = self.modem_call(
+                lambda m: m.data_setup(apn=apn, pdp=pdp, user=user, password=password, auth=auth, enable=True)
+            )
+        except ValueError as e:
+            raise web.ApiError(400, str(e))
+        restarted = False
+        reattached = False
+        if changed.get("reboot_needed") and restart:
+            self.modem_call(lambda m: m.restart())
+            restarted = True
+        elif changed.get("reattach_needed") and restart:
+            self.modem_call(lambda m: m.data_reattach())
+            reattached = True
+        self.emit("data_configured", enabled=True, apn=apn, pdp=pdp, restarted=restarted)
+        if not restarted:
+            d = self.ui_data()
+            self.push("data", **d)
+        elif self.last_data:
+            self.push("data", **self.last_data)
+        return {"ok": True, "changed": changed, "restarted": restarted, "reattached": reattached}
+
+    def ui_data_disable(self, restart: bool = True) -> dict:
+        changed = self.modem_call(lambda m: m.data_disable())
+        restarted = False
+        if changed.get("reboot_needed") and restart:
+            self.modem_call(lambda m: m.restart())
+            restarted = True
+        self.emit("data_configured", enabled=False, restarted=restarted)
+        if not restarted:
+            d = self.ui_data()
+            self.push("data", **d)
+        elif self.last_data:
+            self.push("data", **self.last_data)
+        return {"ok": True, "changed": changed, "restarted": restarted}
+
+    def ui_data_test(self) -> dict:
+        return net.check_connectivity()
+
+    def ui_data_reset_usage(self) -> dict:
+        self.modem_call(lambda m: m.data_reset_usage())
+        d = self.ui_data()
+        self.push("data", **d)
+        return {"ok": True}
+
     def ui_cell(self) -> dict:
         lines = self.modem_call(lambda m: m.at('AT+QENG="servingcell"', timeout=5))
         try:
@@ -581,6 +675,7 @@ class UIMixin:
             "info": self.module_info,
             "network": self.network,
             "signal": self.last_signal,
+            "data": self.last_data,
             "calls": [dict(c, name=self.store.contact_name(c.get("number"))) for c in self.calls.values()],
             "unread": sum(t["unread"] for t in self.store.threads()),
             "ringing": self.announced_incoming,

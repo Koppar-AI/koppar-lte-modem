@@ -7,6 +7,7 @@ the daemon client's equivalent, so the same code runs in-process or through
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import time
 from dataclasses import asdict, dataclass, field
@@ -36,6 +37,43 @@ SIM_ERRORS = {"10": "SIM not inserted", "11": "SIM PIN required", "12": "SIM PUK
 # Characters that survive CSCS="IRA" -> GSM 7-bit unchanged. Anything else
 # (accents, emoji, GSM extension characters like [ ] { } ~ ^ \ |) goes as UCS2.
 _GSM_SAFE = set("@$\n\r !\"#%&'()*+,-./0123456789:;<=>?ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz")
+
+
+def _format_dotted_ipv6(addr: str) -> str:
+    """Convert EC25 16-octet dotted decimal IPv6 into standard compressed IPv6."""
+    s = addr.strip().strip('"')
+    parts = s.split(".")
+    if len(parts) == 16 and all(p.isdigit() for p in parts):
+        octets = [int(p) for p in parts]
+        if all(0 <= o <= 255 for o in octets):
+            return str(ipaddress.IPv6Address(bytes(octets)))
+    return s
+
+
+def _parse_pdp_addr(tok: str) -> tuple[str | None, str | None]:
+    """Parse an IPv4 or (dotted/colon) IPv6 address token from AT+CGCONTRDP / AT+CGPADDR."""
+    s = tok.strip().strip('"')
+    if not s:
+        return None, None
+    if ":" in s:
+        try:
+            return "v6", str(ipaddress.IPv6Address(s.split("/", 1)[0]))
+        except ValueError:
+            return None, None
+    parts = s.split(".")
+    if all(p.isdigit() for p in parts):
+        octets = [int(p) for p in parts]
+        if all(0 <= o <= 255 for o in octets):
+            if len(octets) in (4, 8):
+                return "v4", ".".join(str(o) for o in octets[:4])
+            if len(octets) in (16, 32):
+                return "v6", str(ipaddress.IPv6Address(bytes(octets[:16])))
+    return None, None
+
+
+def _check_at_str(val: str, name: str) -> None:
+    if any(ch in '"\r\n' or not ch.isprintable() for ch in val):
+        raise ValueError(f"invalid characters in {name}")
 
 
 def split_fields(s: str) -> list[str]:
@@ -555,19 +593,86 @@ class Modem:
 
     # ---- data (ECM) ------------------------------------------------------
 
-    def data_setup(self, apn: str, pdp: str = "IPV4V6") -> dict:
+    def data_setup(
+        self,
+        apn: str = "",
+        pdp: str = "IPV4V6",
+        user: str = "",
+        password: str = "",
+        auth: str = "none",
+        enable: bool = True,
+    ) -> dict:
         """Switch the module to ECM (a class-compliant USB network adapter,
-        which macOS and Linux drive without extra software) and set the APN.
-        The module NATs and serves DHCP (192.168.225.x). Needs a restart."""
-        changed = {}
+        which macOS and Linux drive without extra software) and set CID 1
+        APN/PDP/auth, or disable ECM back to RMNET/QMI when enable=False.
+        Changing usbnet needs a module restart; changing APN/PDP/auth in ECM
+        mode needs a radio reattach."""
+        pdp = pdp.upper()
+        if pdp not in ("IP", "IPV6", "IPV4V6"):
+            raise ValueError(f"invalid PDP type: {pdp!r} (expected IP, IPV6, or IPV4V6)")
+        auth = auth.lower()
+        if auth not in ("none", "pap", "chap", "pap_chap"):
+            raise ValueError(f"invalid auth type: {auth!r} (expected none, pap, chap, or pap_chap)")
+        _check_at_str(apn, "apn")
+        _check_at_str(user, "user")
+        _check_at_str(password, "password")
+
+        changed: dict = {}
         cur = self._value('AT+QCFG="usbnet"', "+QCFG")
-        if not cur or split_fields(cur)[-1] != "1":
-            self.at('AT+QCFG="usbnet",1')
-            changed["usbnet"] = f"{cur} -> ecm"
-        self.at(f'AT+CGDCONT=1,"{pdp}","{apn}"')
-        changed["apn"] = apn
-        changed["reboot_needed"] = "usbnet" in changed
+        cur_mode = split_fields(cur)[-1] if cur else None
+        target = "1" if enable else "0"
+        if cur_mode != target:
+            self.at(f'AT+QCFG="usbnet",{target}')
+            changed["usbnet"] = f"{cur} -> {'ecm' if enable else 'rmnet/qmi'}"
+
+        if enable:
+            prev_pdp: str | None = None
+            prev_apn: str | None = None
+            try:
+                for l in self.at("AT+CGDCONT?"):
+                    if l.startswith("+CGDCONT:"):
+                        f = split_fields(l[9:])
+                        if f and f[0] == "1":
+                            prev_pdp = f[1].upper() if len(f) > 1 else None
+                            prev_apn = f[2] if len(f) > 2 else None
+                            break
+            except ATError:
+                pass
+
+            self.at(f'AT+CGDCONT=1,"{pdp}","{apn}"')
+            ip_type = {"IP": 1, "IPV6": 2, "IPV4V6": 3}[pdp]
+            auth_num = {"none": 0, "pap": 1, "chap": 2, "pap_chap": 3}[auth]
+            explicit_auth = bool(user or password or auth != "none")
+            try:
+                self.at(f'AT+QICSGP=1,{ip_type},"{apn}","{user}","{password}",{auth_num}')
+            except ATError:
+                if explicit_auth:
+                    raise
+
+            changed["apn"] = apn
+            changed["pdp"] = pdp
+            changed["reboot_needed"] = "usbnet" in changed
+            apn_or_pdp_or_auth_changed = (prev_apn != apn) or (prev_pdp != pdp) or explicit_auth
+            changed["reattach_needed"] = (not changed["reboot_needed"]) and apn_or_pdp_or_auth_changed
+        else:
+            changed["reboot_needed"] = "usbnet" in changed
+            changed["reattach_needed"] = False
+
         return changed
+
+    def data_disable(self) -> dict:
+        """Disable ECM mode (switch back to RMNET/QMI)."""
+        return self.data_setup(enable=False)
+
+    def data_reattach(self) -> None:
+        """Cycle the radio to re-attach the EPS bearer with updated APN without USB reboot."""
+        self.at("AT+CFUN=0", timeout=15)
+        time.sleep(0.5)
+        self.at("AT+CFUN=1", timeout=15)
+
+    def data_reset_usage(self) -> None:
+        """Reset the module's packet data byte counters."""
+        self.at("AT+QGDCNT=0")
 
     def data_status(self) -> dict:
         d: dict = {}
@@ -577,10 +682,104 @@ class Modem:
             d["usbnet"] = {"0": "rmnet/qmi", "1": "ecm", "2": "mbim", "3": "rndis"}.get(mode, mode)
         except ATError:
             pass
+
+        configured_apn: str | None = None
+        pdp: str | None = None
         try:
-            d["contexts"] = [split_fields(l[9:]) for l in self.at("AT+CGDCONT?") if l.startswith("+CGDCONT:")]
+            contexts = [split_fields(l[9:]) for l in self.at("AT+CGDCONT?") if l.startswith("+CGDCONT:")]
+            d["contexts"] = contexts
+            for f in contexts:
+                if f and f[0] == "1":
+                    pdp = f[1] if len(f) > 1 and f[1] else None
+                    configured_apn = f[2] if len(f) > 2 else None
+                    break
+        except ATError:
+            pass
+        try:
             d["active"] = [split_fields(l[8:]) for l in self.at("AT+CGACT?") if l.startswith("+CGACT:")]
+        except ATError:
+            pass
+        try:
             d["addresses"] = [split_fields(l[9:]) for l in self.at("AT+CGPADDR") if l.startswith("+CGPADDR:")]
         except ATError:
             pass
+
+        ecm_ipv4: bool | None = None
+        ecm_ipv6: bool | None = None
+        try:
+            lines = self.at("AT+QNETDEVSTATUS?")
+            ecm_ipv4 = False
+            ecm_ipv6 = False
+            for l in lines:
+                if l.startswith("+QNETDEVSTATUS:"):
+                    f = split_fields(l[15:])
+                    if len(f) >= 4:
+                        up = f[1] == "2" and f[3] == "1"
+                        if f[2] == "4":
+                            ecm_ipv4 = up
+                        elif f[2] == "6":
+                            ecm_ipv6 = up
+        except ATError:
+            pass
+
+        active_apn: str | None = None
+        carrier_ipv4: str | None = None
+        carrier_ipv6: str | None = None
+        carrier_dns: list[str] = []
+        try:
+            rows = [
+                split_fields(l[11:])
+                for l in self.at("AT+CGCONTRDP")
+                if l.startswith("+CGCONTRDP:")
+            ]
+            cid1_rows = [r for r in rows if r and r[0] == "1"]
+            for f in (cid1_rows or rows):
+                if len(f) < 3:
+                    continue
+                if f[2] and not active_apn:
+                    active_apn = f[2]
+                # Standard 3GPP has 7 fields: cid,bearer,apn,addr,gw,dns1,dns2.
+                # Quectel EC25 dual-stack IPV4V6 emits 8 fields: cid,bearer,apn,ipv4,ipv6,gw,dns1,dns2.
+                dual_split = (
+                    len(f) >= 8
+                    and _parse_pdp_addr(f[3])[0] == "v4"
+                    and _parse_pdp_addr(f[4])[0] == "v6"
+                    and not (_parse_pdp_addr(f[4])[1] or "").startswith("fe80:")
+                )
+                addr_fields = f[3:5] if dual_split else f[3:4]
+                dns_fields = f[6:8] if dual_split else f[5:7]
+                for addr_field in addr_fields:
+                    for tok in addr_field.split():
+                        kind, addr = _parse_pdp_addr(tok)
+                        if kind == "v4" and addr and addr != "0.0.0.0" and not carrier_ipv4:
+                            carrier_ipv4 = addr
+                        elif kind == "v6" and addr and addr != "::" and not carrier_ipv6:
+                            carrier_ipv6 = addr
+                for dns_field in dns_fields:
+                    for tok in dns_field.split():
+                        formatted = _format_dotted_ipv6(tok)
+                        if formatted and formatted not in ("0.0.0.0", "::") and formatted not in carrier_dns:
+                            carrier_dns.append(formatted)
+        except ATError:
+            pass
+
+        usage: dict | None = None
+        try:
+            v = self._value("AT+QGDCNT?", "+QGDCNT")
+            if v:
+                f = split_fields(v)
+                if len(f) >= 2:
+                    usage = {"tx_bytes": int(f[0]), "rx_bytes": int(f[1])}
+        except (ATError, ValueError):
+            pass
+
+        d["configured_apn"] = configured_apn
+        d["pdp"] = pdp
+        d["ecm_ipv4"] = ecm_ipv4
+        d["ecm_ipv6"] = ecm_ipv6
+        d["apn"] = active_apn or configured_apn or None
+        d["carrier_ipv4"] = carrier_ipv4
+        d["carrier_ipv6"] = carrier_ipv6
+        d["carrier_dns"] = carrier_dns
+        d["usage"] = usage
         return d

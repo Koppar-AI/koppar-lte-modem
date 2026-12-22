@@ -238,3 +238,66 @@ def test_sim_mailbox_record_decoding():
     assert adn_number("0381" + "21F3" + "FF" * 8 + "FFFF") == "123"                    # national, no name
     assert adn_number("FF" * 16) is None                                              # empty record
     assert _fcp_record_length("621E820542210020018302 6FC7".replace(" ", "")) == 32
+
+
+def test_data_ecm_and_interface_discovery(rig, tmp_path):
+    from koppar_lte_modem import net
+
+    fake, chan, _ = rig
+    m = Modem(chan.command)
+    # AT command injection via APN/credentials must be rejected before touching the modem.
+    with pytest.raises(ValueError):
+        m.data_setup(apn='bad";AT+CFUN=0;"')
+    with pytest.raises(ValueError):
+        m.data_setup(apn="internet", pdp="BOGUS")
+
+    # Switching from RMNET/QMI -> ECM requires reboot; changing APN while in ECM requires reattach.
+    c = m.data_setup(apn="internet", pdp="IPV4V6")
+    assert c["reboot_needed"] is True and c["reattach_needed"] is False and fake.usbnet == 1
+    c2 = m.data_setup(apn="iot.example", pdp="IPV4V6")
+    assert c2["reboot_needed"] is False and c2["reattach_needed"] is True
+
+    # +CGCONTRDP decodes EC25 16-octet dotted-decimal IPv6 + mixed DNS; usage resets cleanly.
+    st = m.data_status()
+    assert st["usbnet"] == "ecm" and st["ecm_ipv4"] is True and st["ecm_ipv6"] is True
+    assert st["apn"] == "iot.example" and st["carrier_ipv4"] == "10.0.0.1"
+    assert st["carrier_ipv6"] == "2001:db8::1" and "2001:db8::53" in st["carrier_dns"]
+    assert st["usage"] == {"tx_bytes": 12345, "rx_bytes": 67890}
+    m.data_reset_usage()
+    assert m.data_status()["usage"] == {"tx_bytes": 0, "rx_bytes": 0}
+    assert m.data_disable()["reboot_needed"] is True and fake.usbnet == 0
+
+    # macOS ioreg parser ignores unrelated hubs and extracts EC25 BSD interface + driver.
+    ioreg_sample = (
+        '  +-o USB2.0 Hub@14000000  <class IOUSBHostDevice, id 0x1>\n'
+        '    |   "idVendor" = 6720\n'
+        '    |   "idProduct" = 257\n'
+        '    +-o EC25-EUX@14100000  <class IOUSBHostDevice, id 0x2>\n'
+        '      |   "idVendor" = 11388\n'
+        '      |   "idProduct" = 293\n'
+        '      +-o AppleUserECM  <class IOUserNetworkEthernet, id 0x3>\n'
+        '        |   "IOUserClass" = "AppleUserECM"\n'
+        '        |   "BSD Name" = "en11"\n'
+    )
+    assert net._parse_macos_ioreg(ioreg_sample) == ("en11", "AppleUserECM")
+
+    # Linux sysfs discovery matches 2c7c:0125 by walking up the USB parent chain.
+    usb_dev = tmp_path / "devices" / "1-1"
+    usb_if = usb_dev / "1-1:1.4"
+    (usb_if / "driver").mkdir(parents=True)
+    (usb_dev / "idVendor").write_text("2c7c\n")
+    (usb_dev / "idProduct").write_text("0125\n")
+    drv = tmp_path / "drivers" / "cdc_ether"
+    drv.mkdir(parents=True)
+    (usb_if / "driver").rmdir()
+    (usb_if / "driver").symlink_to(drv)
+    sys_net = tmp_path / "sys_net"
+    iface_dir = sys_net / "usb0"
+    iface_dir.mkdir(parents=True)
+    (iface_dir / "device").symlink_to(usb_if)
+    (iface_dir / "operstate").write_text("up\n")
+    (iface_dir / "address").write_text("02:00:00:11:22:33\n")
+    (iface_dir / "mtu").write_text("1500\n")
+    found = net._find_linux_interface(sys_net=sys_net)
+    assert found and found["name"] == "usb0" and found["driver"] == "cdc_ether" and found["link"] == "up"
+
