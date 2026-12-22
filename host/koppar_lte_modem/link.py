@@ -9,7 +9,7 @@ import socket
 import threading
 from pathlib import Path
 
-from .at import ATChannel, ATError, ATTimeout
+from .at import ATChannel, ATError, ATTimeout, RedactedCommand, redact_at
 from .board import Board, BoardError
 from .modem import Modem
 from .transport import open_at_transport
@@ -130,11 +130,17 @@ class DaemonLink(Link):
         return json.loads(raw)
 
     def at(self, cmd, timeout=5.0, data=None):
-        r = self.request({"op": "at", "cmd": cmd, "timeout": timeout, "data": data}, timeout)
+        if isinstance(cmd, RedactedCommand):
+            display = cmd.display
+            req = {"op": "at", "cmd": cmd.wire, "display": display, "timeout": timeout, "data": data}
+        else:
+            display = redact_at(cmd)
+            req = {"op": "at", "cmd": cmd, "timeout": timeout, "data": data}
+        r = self.request(req, timeout)
         if r.get("ok"):
             return r["lines"]
         cls = ATTimeout if r.get("kind") == "timeout" else ATError
-        raise cls(cmd, r.get("error", "failed"), r.get("lines"))
+        raise cls(display, r.get("error", "failed"), r.get("lines"))
 
     def board(self, cmd, timeout=3.0):
         r = self.request({"op": "board", "cmd": cmd, "timeout": timeout}, timeout)

@@ -11,9 +11,14 @@ Needs the audio extra: pip install 'koppar-lte-modem[audio]' (sounddevice, numpy
 
 from __future__ import annotations
 
+import json
+import os
 import queue
+import signal
+import sys
 import threading
 import wave
+from pathlib import Path
 
 DEVICE_NAME = "Koppar"
 
@@ -258,7 +263,38 @@ class Pipe:
         return np.concatenate(parts) if parts else np.zeros(0, np.float32)
 
 
-def bridge(stop: threading.Event | None = None, tap=None) -> dict:
+class Recorder:
+    """Both sides of a bridged call, mixed to one mono WAV when it stops."""
+
+    def __init__(self, path: Path, rate: int):
+        self.path, self.rate = Path(path), rate
+        self.up: list = []
+        self.down: list = []
+        self.lock = threading.Lock()
+
+    def tap(self, direction: str, samples) -> None:
+        with self.lock:
+            (self.up if direction == "up" else self.down).append(samples)
+
+    def save(self) -> str | None:
+        import numpy as np
+        from .store import private_dir
+
+        with self.lock:
+            up = np.concatenate(self.up) if self.up else np.zeros(0, np.float32)
+            down = np.concatenate(self.down) if self.down else np.zeros(0, np.float32)
+        n = max(len(up), len(down))
+        if n == 0:
+            return None
+        mix = np.zeros(n, np.float32)
+        mix[:len(up)] += up * 0.5
+        mix[:len(down)] += down * 0.5
+        private_dir(self.path.parent)
+        write_wav(str(self.path), mix, self.rate)
+        return str(self.path)
+
+
+def bridge(stop: threading.Event | None = None, tap=None, on_start=None, before_stop=None) -> dict:
     """Headset mode: the computer's default mic into the call, the call into
     its default speakers. Runs until `stop` is set (or Ctrl-C). `tap(direction,
     samples)`, if given, gets a copy of each block: "up" is what you say, "down"
@@ -297,19 +333,124 @@ def bridge(stop: threading.Event | None = None, tap=None) -> dict:
                sd.InputStream(device=inp, callback=from_call, **kw),
                sd.OutputStream(device=default_out, callback=speakers, **kw)]
     stop = stop or threading.Event()
+    started = False
     try:
         for st in streams:
             st.start()
+        started = True
+        if on_start is not None:
+            on_start(rate)
         while not stop.wait(0.5):
             pass
     except KeyboardInterrupt:
         pass
     finally:
+        stats = {"up": {"underruns": up.underruns, "drops": up.drops},
+                 "down": {"underruns": down.underruns, "drops": down.drops}}
+        if started and before_stop is not None:
+            before_stop(stats)
         for st in streams:
-            st.stop()
-            st.close()
-    return {"up": {"underruns": up.underruns, "drops": up.drops},
-            "down": {"underruns": down.underruns, "drops": down.drops}}
+            try:
+                st.stop()
+            except Exception:
+                pass
+            try:
+                st.close()
+            except Exception:
+                pass
+    return stats
+
+
+def bridge_worker(record_path: str | None = None) -> int:
+    """Run `bridge()` in an isolated child process controlled by JSON lines on stdin.
+
+    PortAudio/CoreAudio on macOS can deadlock inside `AudioOutputUnitStop` (and
+    again inside `Pa_Terminate` at exit) when tearing down streams. Running the
+    bridge in a disposable child keeps the daemon responsive, saves any call
+    recording before stopping the streams, and lets a watchdog/SIGKILL release
+    the microphone immediately if CoreAudio stalls."""
+    def emit(obj: dict) -> None:
+        try:
+            sys.stdout.write(json.dumps(obj) + "\n")
+            sys.stdout.flush()
+        except OSError:
+            pass
+
+    stop = threading.Event()
+    rec_lock = threading.Lock()
+    recorder: list[Recorder | None] = [None]
+    rec_closed = [False]
+    rate_box: list[int | None] = [None]
+
+    def on_sig(_sig, _frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, on_sig)
+    signal.signal(signal.SIGINT, on_sig)
+
+    def read_cmds():
+        try:
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                cmd = msg.get("cmd")
+                if cmd == "stop":
+                    stop.set()
+                    return
+                if cmd == "record" and msg.get("path"):
+                    with rec_lock:
+                        if recorder[0] is None and not rec_closed[0] and rate_box[0] is not None:
+                            recorder[0] = Recorder(Path(msg["path"]), rate_box[0])
+        except Exception:
+            pass
+        # Parent closed stdin (or died): never linger holding the microphone.
+        stop.set()
+
+    def tap(direction: str, samples) -> None:
+        with rec_lock:
+            r = None if rec_closed[0] else recorder[0]
+        if r is not None:
+            r.tap(direction, samples)
+
+    def on_start(rate: int) -> None:
+        with rec_lock:
+            rate_box[0] = rate
+            if record_path and recorder[0] is None:
+                recorder[0] = Recorder(Path(record_path), rate)
+            recording = recorder[0] is not None
+        emit({"event": "started", "rate": rate, "recording": recording})
+
+    def before_stop(stats: dict) -> None:
+        saved = None
+        with rec_lock:
+            rec_closed[0] = True
+            r = recorder[0]
+            recorder[0] = None
+        if r is not None:
+            try:
+                saved = r.save()
+            except Exception as e:
+                emit({"event": "record_error", "error": str(e)})
+        emit({"event": "stopping", "stats": stats, "recording": saved})
+        # If CoreAudio deadlocks in st.stop() or Pa_Terminate() at process exit,
+        # exit hard so the kernel immediately drops the audio session and releases
+        # the mic. Left armed as a daemon timer so normal exit finishes promptly.
+        t = threading.Timer(1.5, os._exit, args=(0,))
+        t.daemon = True
+        t.start()
+
+    threading.Thread(target=read_cmds, name="koppar-bridge-cmds", daemon=True).start()
+    try:
+        bridge(stop, tap=tap, on_start=on_start, before_stop=before_stop)
+    except Exception as e:
+        emit({"event": "error", "error": str(e)})
+        return 1
+    return 0
 
 
 def tone(freq: float, seconds: float, rate: int, level_db: float = -12.0):
