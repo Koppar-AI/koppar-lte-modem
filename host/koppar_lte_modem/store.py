@@ -29,7 +29,7 @@ DEFAULT_SETTINGS = {
     # voicemail does (it usually takes them after 20 s), play a greeting, record.
     "voicemail": {"enabled": False, "answer_after": 15, "max_seconds": 120, "greeting": "text",
                   "greeting_text": "Hello. I can't take your call right now. Please leave a message after the tone."},
-    "voicemail_number": "",          # the operator's voicemail; empty: found from call forwarding
+    "voicemail_number": "",          # to listen to the operator's voicemail; empty: from the SIM or the operator table
 }
 
 SCHEMA = """

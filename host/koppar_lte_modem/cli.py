@@ -12,10 +12,24 @@ import logging
 import sys
 import time
 
+from . import net
 from .at import ATError
 from .board import BoardError
 from .link import DaemonLink, Link
 from .transport import TransportError
+
+
+def _fmt_bytes(n: int | None) -> str:
+    if n is None:
+        return "-"
+    val = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(val) < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.0f} {unit}" if val >= 100 else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{n} B"
 
 
 def _print(args, obj, human=None):
@@ -100,8 +114,8 @@ def cmd_power(args, link):
 def cmd_setup(args, link):
     m = link.modem()
     changed = m.setup(rate=args.rate)
-    if args.apn:
-        d = m.data_setup(args.apn)
+    if args.data or args.apn:
+        d = m.data_setup(apn=args.apn or "")
         changed["data"] = d
         changed["reboot_needed"] = changed["reboot_needed"] or d["reboot_needed"]
     if args.autopower is not None:
@@ -112,6 +126,9 @@ def cmd_setup(args, link):
     if changed.get("reboot_needed") and not args.no_restart:
         m.restart()
         changed["restarted"] = True
+    elif (changed.get("data") or {}).get("reattach_needed") and not args.no_restart:
+        m.data_reattach()
+        changed["reattached"] = True
     _print(args, changed)
 
 
@@ -203,16 +220,171 @@ def cmd_dtmf(args, link):
     link.modem().dtmf(args.digits)
 
 
-def cmd_data(args, link):
-    m = link.modem()
-    if args.action == "setup":
-        d = m.data_setup(args.apn)
-        if d["reboot_needed"]:
-            m.restart()
-            d["restarted"] = True
-        _print(args, d)
+def _wait_data_interface(timeout: float = 35.0, initial_delay: float = 0.0) -> dict | None:
+    deadline = time.monotonic() + timeout
+    if initial_delay > 0:
+        time.sleep(min(initial_delay, timeout))
+    while time.monotonic() < deadline:
+        iface = net.find_interface()
+        if iface and (iface.get("ipv4") or iface.get("ipv6")):
+            return iface
+        time.sleep(1.0)
+    return net.find_interface()
+
+
+def _print_data_status(d: dict) -> None:
+    rows: list[tuple[str, str]] = [("state", d.get("state") or "unknown")]
+    usbnet = d.get("usbnet")
+    if usbnet:
+        ecm = []
+        if d.get("ecm_ipv4") is not None:
+            ecm.append(f"IPv4 {'on' if d['ecm_ipv4'] else 'off'}")
+        if d.get("ecm_ipv6") is not None:
+            ecm.append(f"IPv6 {'on' if d['ecm_ipv6'] else 'off'}")
+        rows.append(("usbnet", f"{usbnet} ({', '.join(ecm)})" if ecm else usbnet))
+    apn = d.get("apn") or d.get("configured_apn")
+    if apn or d.get("pdp"):
+        apn_txt = apn or "(carrier default)"
+        if d.get("pdp"):
+            apn_txt = f"{apn_txt} [{d['pdp']}]"
+        rows.append(("apn", apn_txt))
+    if d.get("carrier_ipv4") or d.get("carrier_ipv6"):
+        ips = [x for x in (d.get("carrier_ipv4"), d.get("carrier_ipv6")) if x]
+        rows.append(("carrier_ip", ", ".join(ips)))
+    iface = d.get("interface")
+    if iface:
+        drv = f" ({iface['driver']})" if iface.get("driver") else ""
+        link_st = f", {iface['link']}" if iface.get("link") else ""
+        rows.append(("interface", f"{iface['name']}{drv}{link_st}"))
+        if iface.get("ipv4"):
+            rows.append(("ipv4", iface["ipv4"]))
+        if iface.get("ipv6"):
+            rows.append(("ipv6", iface["ipv6"]))
+        if iface.get("gateway"):
+            rows.append(("gateway", iface["gateway"]))
+        if iface.get("dns"):
+            rows.append(("dns", ", ".join(iface["dns"])))
+        if iface.get("is_default_route"):
+            rows.append(("default_route", "yes"))
+        else:
+            other = iface.get("default_interface")
+            rows.append(("default_route", f"no (default via {other})" if other else "no"))
     else:
-        _print(args, m.data_status())
+        rows.append(("interface", "not found"))
+    usage = d.get("usage")
+    if usage:
+        rows.append(("usage", f"RX {_fmt_bytes(usage.get('rx_bytes'))}, TX {_fmt_bytes(usage.get('tx_bytes'))}"))
+    linux = d.get("linux")
+    if linux and not linux.get("udev_installed"):
+        note = "udev rule not installed"
+        if linux.get("modem_manager_active"):
+            note += " (ModemManager active)"
+        rows.append(("warning", f"{note}; run: sudo koppar-lte-modem data install-linux"))
+    width = max((len(k) for k, _ in rows), default=0)
+    for k, v in rows:
+        print(f"{k:<{width}}  {v}")
+
+
+def cmd_data(args, link):
+    if args.action == "test":
+        r = net.check_connectivity()
+
+        def human(res):
+            if res.get("reachable"):
+                lat = f" ({res['latency_ms']:.1f} ms)" if res.get("latency_ms") is not None else ""
+                via = f" via {res['interface']}" if res.get("interface") else ""
+                src = f" ({res['source_ip']})" if res.get("source_ip") else ""
+                print(f"reachable: {res['target']}{lat}{via}{src}")
+            else:
+                err = res.get("error") or "unreachable"
+                via = f" via {res['interface']}" if res.get("interface") else ""
+                print(f"unreachable: {res['target']}{via} ({err})")
+
+        _print(args, r, human)
+        if not r.get("reachable"):
+            sys.exit(1)
+        return
+
+    if args.action == "install-linux":
+        res = net.install_udev_rules(dry_run=args.print)
+        if args.print and not args.json:
+            text = res.get("rules") or net.udev_rules_text()
+            sys.stdout.write(text if text.endswith("\n") else text + "\n")
+            return
+
+        def human(r):
+            if r.get("installed"):
+                reloaded = " (udev reloaded)" if r.get("reloaded") else ""
+                print(f"installed {r['path']}{reloaded}")
+            else:
+                print(f"not installed: {r['path']}")
+            if r.get("hint"):
+                print(r["hint"])
+
+        _print(args, res, human)
+        if not args.print and not res.get("installed"):
+            sys.exit(1)
+        return
+
+    if args.action == "status":
+        modem_data = None
+        modem_connected = False
+        registered = True
+        try:
+            m = link.modem()
+            modem_data = m.data_status()
+            modem_connected = True
+            try:
+                registered = bool(m.registration().get("registered"))
+            except ATError:
+                pass
+        except (ATError, TransportError, BoardError):
+            pass
+        d = net.summarize_data(
+            modem_data,
+            net.find_interface(),
+            modem_connected=modem_connected,
+            registered=registered,
+        )
+        _print(args, d, _print_data_status)
+        return
+
+    m = link.modem()
+    if args.action in ("enable", "setup"):
+        d = m.data_setup(
+            apn=args.apn,
+            pdp=args.pdp,
+            user=getattr(args, "user", ""),
+            password=getattr(args, "password", ""),
+            auth=getattr(args, "auth", "none"),
+            enable=True,
+        )
+        restarted = False
+        reattached = False
+        if d.get("reboot_needed") and not args.no_restart:
+            m.restart()
+            restarted = True
+        elif d.get("reattach_needed") and not args.no_restart:
+            m.data_reattach()
+            reattached = True
+        out = dict(d, restarted=restarted, reattached=reattached)
+        if args.wait and not (d.get("reboot_needed") and args.no_restart):
+            if not args.json:
+                print("waiting for LTE network interface...", file=sys.stderr, flush=True)
+            iface = _wait_data_interface(35.0, initial_delay=3.0 if restarted else 0.5)
+            out["interface"] = iface
+            out["connected"] = bool(iface and (iface.get("ipv4") or iface.get("ipv6")))
+        _print(args, out)
+    elif args.action == "disable":
+        d = m.data_disable()
+        restarted = False
+        if d.get("reboot_needed") and not args.no_restart:
+            m.restart()
+            restarted = True
+        _print(args, dict(d, restarted=restarted))
+    elif args.action == "reset-usage":
+        m.data_reset_usage()
+        _print(args, {"ok": True}, lambda _: print("cellular data usage counters reset"))
 
 
 def cmd_board(args, link):
@@ -420,6 +592,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("setup", help="one-time module settings: PCM audio for the board, URC port, optional data")
     s.add_argument("--rate", type=int, choices=[8000, 16000], default=8000, help="call audio rate (match the firmware)")
+    s.add_argument("--data", action="store_true", help="also enable LTE internet (ECM network adapter) with carrier-default APN")
     s.add_argument("--apn", help="also set up data (ECM network adapter) with this APN")
     s.add_argument("--autopower", dest="autopower", action="store_true", default=None, help="power the module on at plug-in")
     s.add_argument("--no-autopower", dest="autopower", action="store_false")
@@ -454,11 +627,28 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("digits")
     s.set_defaults(fn=cmd_dtmf)
 
-    s = sub.add_parser("data", help="LTE data as a USB network adapter (ECM)")
+    s = sub.add_parser("data", help="LTE internet as a USB network adapter (CDC-ECM)")
     ss = s.add_subparsers(dest="action", required=True)
-    x = ss.add_parser("setup")
-    x.add_argument("--apn", required=True)
-    ss.add_parser("status")
+    ss.add_parser("status", help="modem data mode, APN, OS network interface and usage")
+    x = ss.add_parser("enable", help="enable LTE internet (CDC-ECM)")
+    x.add_argument("--apn", default="", help="carrier APN (default: carrier/network default)")
+    x.add_argument("--pdp", choices=["IPV4V6", "IP", "IPV6"], default="IPV4V6", help="PDP type (default: IPV4V6)")
+    x.add_argument("--user", default="", help="APN username")
+    x.add_argument("--password", default="", help="APN password")
+    x.add_argument("--auth", choices=["none", "pap", "chap", "pap_chap"], default="none", help="APN auth method")
+    x.add_argument("--no-restart", action="store_true", help="don't restart or reattach the module to apply")
+    x.add_argument("--wait", action="store_true", help="wait up to 35 s for the ECM interface to get an IP")
+    x = ss.add_parser("disable", help="disable CDC-ECM data mode")
+    x.add_argument("--no-restart", action="store_true", help="don't restart the module to apply")
+    x = ss.add_parser("setup", help="enable LTE internet (alias for 'data enable')")
+    x.add_argument("--apn", default="", help="carrier APN (default: carrier/network default)")
+    x.add_argument("--pdp", choices=["IPV4V6", "IP", "IPV6"], default="IPV4V6", help="PDP type (default: IPV4V6)")
+    x.add_argument("--no-restart", action="store_true", help="don't restart or reattach the module to apply")
+    x.add_argument("--wait", action="store_true", help="wait up to 35 s for the ECM interface to get an IP")
+    ss.add_parser("test", help="test internet reachability over the LTE interface")
+    ss.add_parser("reset-usage", help="reset the module's cellular TX/RX byte counters")
+    x = ss.add_parser("install-linux", help="install udev rules for Linux (ModemManager / ECM interface)")
+    x.add_argument("--print", action="store_true", help="print the udev rules to stdout instead of installing")
     s.set_defaults(fn=cmd_data)
 
     s = sub.add_parser("audio", help="call audio: test | devices | play | record | bridge | mode")
@@ -507,7 +697,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.WARNING - 10 * args.verbose, format="%(asctime)s %(name)s %(message)s")
-    if args.fn in (cmd_daemon, cmd_events):
+    if args.fn in (cmd_daemon, cmd_events) or (args.fn is cmd_data and args.action in ("test", "install-linux")):
         return args.fn(args, None)
     link = Link.open(use_daemon=not args.direct)
     try:

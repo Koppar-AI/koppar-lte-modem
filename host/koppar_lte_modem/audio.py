@@ -195,32 +195,121 @@ def record_file(path: str, seconds: float) -> None:
     write_wav(path, x[:, 0], rate)
 
 
-def bridge(stop: threading.Event | None = None, tap=None) -> None:
+class Pipe:
+    """Audio from one device's clock to another's.
+
+    Two sound devices never run at exactly the same rate (the Mac's microphone
+    and the Koppar sound card each have their own clock), so one can't feed the
+    other directly: that starves and the call chops. This keeps about `target`
+    seconds queued between them: it waits until that much is in before playing,
+    drops the oldest audio if the writer runs ahead (past `most`), and pads with
+    silence if it runs dry (then refills before playing again).
+    """
+
+    def __init__(self, rate: int, target: float = 0.06, most: float = 0.2):
+        import collections
+
+        self.target, self.most = int(rate * target), int(rate * most)
+        self._chunks: collections.deque = collections.deque()
+        self._fill = 0
+        self._primed = False
+        self._lock = threading.Lock()
+        self.underruns = self.drops = 0
+
+    def write(self, x) -> None:
+        with self._lock:
+            self._chunks.append(x)
+            self._fill += len(x)
+            if self._fill > self.most:                 # the writer runs fast: catch up
+                self._take(self._fill - self.target)
+                self.drops += 1
+
+    def read(self, n: int):
+        import numpy as np
+
+        with self._lock:
+            if not self._primed:
+                if self._fill < self.target:
+                    return np.zeros(n, np.float32)
+                self._primed = True
+            if self._fill < n:                          # ran dry: silence, then refill
+                out = np.zeros(n, np.float32)
+                got = self._take(self._fill)
+                out[:len(got)] = got
+                self._primed = False
+                self.underruns += 1
+                return out
+            return self._take(n)
+
+    def _take(self, n: int):
+        import numpy as np
+
+        parts, got = [], 0
+        while got < n and self._chunks:
+            c = self._chunks[0]
+            if len(c) <= n - got:
+                parts.append(self._chunks.popleft())
+                got += len(c)
+            else:
+                parts.append(c[:n - got])
+                self._chunks[0] = c[n - got:]
+                got = n
+        self._fill -= got
+        return np.concatenate(parts) if parts else np.zeros(0, np.float32)
+
+
+def bridge(stop: threading.Event | None = None, tap=None) -> dict:
     """Headset mode: the computer's default mic into the call, the call into
     its default speakers. Runs until `stop` is set (or Ctrl-C). `tap(direction,
     samples)`, if given, gets a copy of each block: "up" is what you say, "down"
-    what the caller says (float32 mono at the call rate)."""
+    what the caller says (float32 mono at the call rate). Returns the jitter
+    buffers' counts (underruns, drops) for each direction.
+
+    Four one-way streams, each on its own device's clock, joined by Pipes: a
+    duplex stream across two devices (as before) starves every few blocks on
+    macOS, which chopped the call into ~40 ms gaps."""
     sd = _sd()
     inp, out, rate = find_device()
     default_in, default_out = sd.default.device
+    up, down = Pipe(rate), Pipe(rate)
 
-    def through(direction):
-        def cb(indata, outdata, frames, t, status):
-            outdata[:] = indata
-            if tap is not None:
-                tap(direction, indata[:, 0].copy())
-        return cb
+    def mic(indata, frames, t, status):
+        x = indata[:, 0].copy()
+        up.write(x)
+        if tap is not None:
+            tap("up", x)
 
-    up = sd.Stream(device=(default_in, out), samplerate=rate, channels=1, dtype="float32", callback=through("up"))
-    down = sd.Stream(device=(inp, default_out), samplerate=rate, channels=1, dtype="float32",
-                     callback=through("down"))
+    def to_call(outdata, frames, t, status):
+        outdata[:, 0] = up.read(frames)
+
+    def from_call(indata, frames, t, status):
+        x = indata[:, 0].copy()
+        down.write(x)
+        if tap is not None:
+            tap("down", x)
+
+    def speakers(outdata, frames, t, status):
+        outdata[:, 0] = down.read(frames)
+
+    kw = dict(samplerate=rate, channels=1, dtype="float32", blocksize=rate // 50, latency="high")   # 20 ms blocks
+    streams = [sd.InputStream(device=default_in, callback=mic, **kw),
+               sd.OutputStream(device=out, callback=to_call, **kw),
+               sd.InputStream(device=inp, callback=from_call, **kw),
+               sd.OutputStream(device=default_out, callback=speakers, **kw)]
     stop = stop or threading.Event()
-    with up, down:
-        try:
-            while not stop.wait(0.5):
-                pass
-        except KeyboardInterrupt:
+    try:
+        for st in streams:
+            st.start()
+        while not stop.wait(0.5):
             pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for st in streams:
+            st.stop()
+            st.close()
+    return {"up": {"underruns": up.underruns, "drops": up.drops},
+            "down": {"underruns": down.underruns, "drops": down.drops}}
 
 
 def tone(freq: float, seconds: float, rate: int, level_db: float = -12.0):

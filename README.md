@@ -47,7 +47,7 @@ One USB-C cable, and the computer sees three ordinary devices through the on-boa
 
 | Device | From | For |
 |---|---|---|
-| Network adapter | Quectel EC25-EUX (U8) | LTE data, with 3G and 2G fallback (European bands) |
+| Network adapter | Quectel EC25-EUX (U8) | LTE internet over USB Ethernet (CDC-ECM), driven natively on macOS and Linux, with 3G and 2G fallback (European bands) |
 | Serial ports | EC25-EUX | AT commands: caller ID (`+CLIP`), texts (`AT+CMGS`), answer (`ATA`) |
 | USB sound card | RP2040 (U5) | Call audio: the module's 1.8 V PCM interface, level-shifted, as a USB microphone and speaker |
 
@@ -62,8 +62,11 @@ transmit bursts, and 3.3 V for the hub, the RP2040 and its flash.
 The [schematic](images/schematic.png) is also in [PDF](board/fab/schematic.pdf).
 
 On a Mac, **Koppar Phone** puts the line in the menu bar: texts, calls on the
-computer's microphone and speakers, voicemail, and the network in detail
-([more](host/README.md#koppar-phone-the-menu-bar-app-macos)).
+computer's microphone and speakers, voicemail, LTE internet, and the network in
+detail ([more](host/README.md#koppar-phone-the-menu-bar-app-macos)). On both macOS
+and Linux, `koppar-lte-modem data enable` turns on LTE internet using the built-in
+USB Ethernet (CDC-ECM) driver (on Linux, run `sudo koppar-lte-modem data install-linux`
+once for the udev rules; [details](host/README.md#internet-macos-and-linux)).
 
 ![Koppar Phone: the menu-bar panel over the full window, on the calls page (phone numbers blurred)](images/koppar-phone.png)
 
@@ -153,7 +156,7 @@ three are fixed here, along with the parts list and the assembly rotations.
 |---|---|
 | Board | Rev B: built; works with the EC25-EUX fitted: calls, texts and call audio ([results](#built-and-tested)). Board 1 needs its module's USB pins reflowed. |
 | Firmware | USB sound card carrying call audio both ways, module power and reset, LEDs, updates over USB. |
-| Software | [`host/`](host): the command line and daemon, and Koppar Phone for macOS (menu bar, call panel, texts, voicemail). Releases build it for macOS and Linux. |
+| Software | [`host/`](host): the command line and daemon, LTE internet on macOS and Linux via built-in USB Ethernet (CDC-ECM), and Koppar Phone for macOS (menu bar, call panel, texts, voicemail). Releases build it for macOS and Linux. |
 | Next | Rev C ([`REV-C.md`](REV-C.md)): recovery buttons, the SIM drawn on the board, the module placed by the assembler, signed firmware updates. VoLTE on the module. |
 
 VoLTE is optional on the EC25-EUX. Where 2G and 3G are switched off, calls need a

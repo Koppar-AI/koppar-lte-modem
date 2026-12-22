@@ -42,18 +42,57 @@ async function blobOf(path) {
   if (!res.ok) throw new ApiError(res.status === 404 ? "not found" : `HTTP ${res.status}`);
   return res.blob();
 }
-// A play button that fetches the audio (with the session) and becomes a player.
-function player(path, title) {
-  const btn = h("button", { class: "btn sm", title: title || "Play" }, icon("play"), "Play");
+// A compact player: a Play button that, once started, shows pause, a thin
+// progress bar (click to seek) and the time. One recording plays at a time, and
+// it keeps playing when the page redraws (the new widget picks it up).
+const PLAYING = { path: null, audio: null, url: null };
+function syncPlayers() { document.querySelectorAll(".playr").forEach(el => el._sync && el._sync()); }
+async function startPlaying(path) {
+  if (PLAYING.audio) { PLAYING.audio.pause(); URL.revokeObjectURL(PLAYING.url); }
+  PLAYING.path = path; PLAYING.audio = null;
+  syncPlayers();
+  const url = URL.createObjectURL(await blobOf(path));
+  if (PLAYING.path !== path) { URL.revokeObjectURL(url); return; }   // another one was started meanwhile
+  const a = new Audio(url);
+  for (const ev of ["play", "pause", "timeupdate", "loadedmetadata", "ended"]) a.addEventListener(ev, syncPlayers);
+  Object.assign(PLAYING, { audio: a, url });
+  await a.play();
+}
+// `compact`: an icon-only button, and the bar and time go in `box.line` for the
+// caller to place (the call log puts it on a row of its own under the call).
+function player(path, title, compact = false) {
+  const btn = h("button", { class: "btn sm" + (compact ? " ghost" : ""), title: title || "Play" });
+  const fill = h("i");
+  const bar = h("span", { class: "playr-bar", title: "Jump to" }, fill);
+  const time = h("span", { class: "playr-time" });
+  const line = h("span", { class: "playr-line" }, bar, time);
+  const box = h("span", { class: "playr" }, btn, compact ? null : line);
+  box.line = line;
+  box._sync = () => {
+    const mine = PLAYING.path === path, a = mine ? PLAYING.audio : null;
+    const on = a && !a.paused;
+    box.classList.toggle("open", mine);
+    line.classList.toggle("open", mine);
+    if (compact) { const tr = line.closest("tr"); if (tr) tr.hidden = !mine; }
+    btn.replaceChildren(icon(on ? "pause" : "play"), mine || compact ? "" : "Play");
+    btn.setAttribute("aria-label", on ? "Pause" : "Play");
+    const d = a && isFinite(a.duration) ? a.duration : 0, t = a ? a.currentTime : 0;
+    fill.style.width = d ? `${(100 * t / d).toFixed(1)}%` : "0";
+    time.textContent = mine ? `${fmtDur(t)} / ${d ? fmtDur(d) : "…"}` : "";
+  };
   btn.addEventListener("click", async () => {
-    btn.disabled = true;
-    try {
-      const a = h("audio", { class: "player", controls: true, autoplay: true, title: title || "" });
-      a.src = URL.createObjectURL(await blobOf(path));
-      btn.replaceWith(a);
-    } catch (e) { toast(e.message, true); btn.disabled = false; }
+    const a = PLAYING.path === path ? PLAYING.audio : null;
+    if (a) { a.paused ? a.play() : a.pause(); return; }
+    try { await startPlaying(path); } catch (e) { toast(e.message, true); PLAYING.path = null; syncPlayers(); }
   });
-  return btn;
+  bar.addEventListener("click", e => {
+    const a = PLAYING.path === path ? PLAYING.audio : null;
+    if (!a || !isFinite(a.duration)) return;
+    const r = bar.getBoundingClientRect();
+    a.currentTime = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * a.duration;
+  });
+  box._sync();
+  return box;
 }
 async function download(path, name) {
   try {
@@ -110,6 +149,7 @@ const ICONS = {
   user: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M4 21a8 8 0 0 1 16 0",
   vm: "M6.5 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM17.5 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM6.5 15.5h11",
   play: "M8 5v14l11-7z",
+  pause: "M8 5v14M16 5v14",
   trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13",
 };
 function icon(name) {
@@ -145,6 +185,13 @@ function fmtTime(iso, withDate) {
   return d.toLocaleDateString(undefined, { day: "numeric", month: "short" }) + " " + t;
 }
 function fmtDur(s) { s = Math.max(0, Math.round(s)); return `${Math.floor(s / 60)}:${pad(s % 60)}`; }
+function fmtBytes(n) {
+  if (n == null || !isFinite(n)) return "–";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0, v = Math.max(0, Number(n));
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i === 0 ? Math.round(v) : v >= 100 ? v.toFixed(0) : v.toFixed(1)) + " " + u[i];
+}
 function nameOf(num) { return (num && S.contacts[num]) || num || "Unknown"; }
 function avatar(num, cls = "") {
   const name = num && S.contacts[num];
@@ -183,6 +230,7 @@ function describe(ev) {
     case "module_off": return "Module switched off";
     case "modem_disconnected": return "Modem left USB";
     case "board_disconnected": return "Board unplugged";
+    case "mac_audio_stats": return `Mac audio stopped: ${d.down_underruns + d.up_underruns ? `${d.down_underruns} gaps from the call, ${d.up_underruns} to it` : "no gaps"}`;
     case "module_switched_off": return `Modem switched off cleanly in ${d.seconds} s: safe to unplug`;
     case "daemon_error": return `Daemon: ${d.message}`;
     case "ussd": return `USSD (${d.status}): ${d.text}`;
@@ -192,6 +240,11 @@ function describe(ev) {
     case "voicemail_failed": return `Voicemail failed: ${d.error}`;
     case "voicemail_waiting": return d.active ? `Operator voicemail: ${d.count ? d.count + " new" : "new messages"}` : "Operator voicemail: no new messages";
     case "board_error": return `Board: ${d.message}`;
+    case "data_configured": {
+      const action = d.enabled === false ? "Mobile internet disabled" : "Mobile internet enabled";
+      const extra = [d.apn ? `APN ${d.apn}` : "", d.pdp || "", d.restarted ? "modem restarting" : ""].filter(Boolean);
+      return extra.length ? `${action} (${extra.join(" · ")})` : action;
+    }
     default: return ev.event;
   }
 }
@@ -202,6 +255,7 @@ const S = {
   view: "overview", state: null, live: false, contacts: {}, threads: [], sel: null, convo: [],
   events: [], evKind: "", evQuery: "", evSel: null, atlog: [], showPoll: false, history: [], histPos: -1,
   signal: [], hours: 6, metric: "rsrp", cell: null, scan: null, ussd: [], device: null, settings: null,
+  data: null, dataTest: null, dataTesting: false, dataBusy: false, apnOpen: false, apnForm: null,
   scheduled: [], calls: [], voicemails: [], dial: "", callStart: null, callMin: false, keypad: false, starred: false,
   query: "", draft: "", scheduleOn: false,
 };
@@ -240,6 +294,12 @@ function renderTop() {
     [net.operator || net.state, net.tech, net.band].filter(Boolean).join(" · ")));
   if (sig.rssi != null || sig.bars != null) chips.push(h("span", { class: "chip", title: "signal" }, bars(sig.bars || 0),
     sig.rsrp != null ? `${sig.rsrp} dBm` : sig.rssi != null ? `${sig.rssi} dBm` : ""));
+  if (st.data && st.data.state === "connected") {
+    const iface = st.data.interface || {};
+    const label = iface.name ? `Internet · ${iface.name}${iface.is_default_route ? " (primary)" : ""}` : "Internet";
+    chips.push(h("button", { class: "chip click", title: "Mobile internet status and settings", onclick: () => go("network") },
+      h("span", { class: "dot good" }), label));
+  }
   const call = currentCall();
   if (call && S.callMin) chips.push(h("button", { class: "btn sm good", onclick: () => { S.callMin = false; renderCall(); } },
     icon("phone"), `${callLabel(call)} – return`));
@@ -271,7 +331,13 @@ async function load(view) {
     if (view === "voicemail") { S.voicemails = await GET("/api/voicemail"); S.settings = await GET("/api/settings"); }
     if (view === "events") S.events = await GET("/api/events?limit=300" + (S.evKind ? "&kind=" + S.evKind : ""));
     if (view === "console") S.atlog = await GET("/api/atlog" + (S.showPoll ? "?poll=1" : ""));
-    if (view === "network") { S.signal = await GET("/api/signal?hours=" + S.hours); S.scan = await GET("/api/scan"); if (!S.ussd.length) S.ussd = (await GET("/api/events?kind=ussd&limit=20")); }
+    if (view === "network") {
+      S.signal = await GET("/api/signal?hours=" + S.hours);
+      S.scan = await GET("/api/scan");
+      S.data = await GET("/api/data");
+      if (S.state) S.state.data = S.data;
+      if (!S.ussd.length) S.ussd = (await GET("/api/events?kind=ussd&limit=20"));
+    }
     if (view === "automations") { S.settings = await GET("/api/settings"); S.scheduled = await GET("/api/scheduled"); }
     if (view === "device") S.device = await GET("/api/device");
   } catch (e) { if (!(e instanceof ApiError && e.message === "not authorised")) toast(e.message, true); }
@@ -280,6 +346,7 @@ async function loadThreads() { S.threads = await GET("/api/threads"); }
 async function loadContacts() { S.contacts = Object.fromEntries((await GET("/api/contacts")).map(c => [c.number, c.name])); }
 async function refreshState() {
   try { S.state = await GET("/api/state"); } catch (e) { return; }
+  if (S.state && S.state.data) S.data = S.state.data;
   const call = currentCall();
   if (call && call.state === "active" && !S.callStart) S.callStart = Date.now();
   if (!call) { S.callStart = null; S.callMin = false; S.keypad = false; }
@@ -322,6 +389,7 @@ function overview() {
           h("dt", { text: "Operator" }), h("dd", { text: net.operator || "–" }),
           h("dt", { text: "Registration" }), h("dd", { text: net.state || "–" }),
           h("dt", { text: "Radio" }), h("dd", { text: [net.tech, net.band].filter(Boolean).join(" · ") || "–" }),
+          h("dt", { text: "Internet" }), h("dd", { text: dataSummary(st.data || S.data) }),
           h("dt", { text: "Modem" }), h("dd", { text: st.modem ? "connected" : "not connected" }))),
       h("section", { class: "card" }, h("h2", { text: "SIM and module" }),
         h("dl", { class: "kv" },
@@ -333,7 +401,7 @@ function overview() {
         h("div", { class: "stack" },
           h("button", { class: "btn primary", onclick: () => go("messages", "__new") }, "Send a text"),
           h("button", { class: "btn", onclick: () => go("calls") }, "Make a call"),
-          h("button", { class: "btn", onclick: () => go("network") }, "USSD code, cell details, scan"),
+          h("button", { class: "btn", onclick: () => go("network") }, "Mobile internet, cell details, scan"),
           h("button", { class: "btn", onclick: () => go("automations") }, "Auto-reply, forwarding, webhooks")))),
     h("section", { class: "card", style: { marginTop: "14px" } },
       h("div", { class: "spread" }, h("h2", { text: "Recent activity" }), h("button", { class: "btn sm ghost", onclick: () => go("events") }, "All events")),
@@ -504,22 +572,27 @@ function calls() {
             onclick: () => { S.dial = S.dial.slice(0, -1); display.value = S.dial; display.focus(); } }, icon("del"))),
         keypad(k => { S.dial += k; display.value = S.dial; }),
         h("button", { class: "btn good dial-call", onclick: () => dial(S.dial) }, icon("phone"), "Call")),
-      h("section", { class: "card", style: { padding: "0", overflow: "hidden" } },
+      h("section", { class: "card", style: { padding: "0", overflowX: "auto" } },
         h("div", { style: { padding: "14px 16px 8px" } }, h("h2", { text: "Call log" })),
         S.calls.length ? h("table", { class: "t" },
-          h("thead", {}, h("tr", {}, ["", "Who", "When", "Length", ""].map(t => h("th", { text: t })))),
-          h("tbody", {}, S.calls.map(c => {
+          h("thead", {}, h("tr", {}, ["", "Who", "When", ""].map(t => h("th", { text: t })))),
+          h("tbody", {}, S.calls.flatMap(c => {
             const missed = c.direction === "in" && !c.answered;
             const len = c.answered && c.ended ? fmtDur((new Date(c.ended) - new Date(c.answered)) / 1000) : missed ? "missed" : "–";
-            return h("tr", {},
+            const rec = c.recording ? player(`/api/calls/${c.id}/recording`, "Play the recording", true) : null;
+            const row = h("tr", { class: rec ? "has-line" : "" },
               h("td", { class: "dir" + (missed ? " missed" : ""), title: c.direction === "in" ? "incoming" : "outgoing", text: c.direction === "in" ? "↙" : "↗" }),
               h("td", {}, h("div", { text: c.name || c.number || "Unknown" }), c.name ? h("div", { class: "faint small mono", text: c.number }) : null),
-              h("td", { class: "muted", text: fmtTime(c.started, true) }),
-              h("td", { class: missed ? "muted" : "", text: len }),
-              h("td", {}, h("div", { class: "row" },
-                c.recording ? player(`/api/calls/${c.id}/recording`, "Recording of this call") : null,
+              h("td", { class: "nowrap" }, h("div", { class: "muted", text: fmtTime(c.started, true) }),
+                h("div", { class: "faint small", text: len, title: missed ? "" : "length" })),
+              h("td", { class: "actions" }, h("div", { class: "row tight" },
+                rec,
                 c.number ? h("button", { class: "btn sm ghost", onclick: () => dial(c.number), title: "Call back" }, icon("phone")) : null,
                 c.number ? h("button", { class: "btn sm ghost", onclick: () => go("messages", c.number), title: "Text" }, icon("msg")) : null)));
+            if (!rec) return [row];
+            const under = h("tr", { class: "play-row", hidden: PLAYING.path !== `/api/calls/${c.id}/recording` }, h("td"), h("td", { colspan: 3 }, rec.line));
+            queueMicrotask(() => rec._sync());
+            return [row, under];
           }))) : h("div", { class: "empty", text: "No calls yet." }))));
 }
 async function dial(number) {
@@ -609,7 +682,7 @@ function voicemail() {
   const greetText = h("textarea", { class: "input", rows: "3", value: vm.greeting_text || "", "aria-label": "Greeting" });
   const after = h("input", { class: "input", type: "number", min: "5", max: "60", value: vm.answer_after ?? 15, style: { width: "110px" }, "aria-label": "Answer after seconds" });
   const maxLen = h("input", { class: "input", type: "number", min: "15", max: "600", value: vm.max_seconds ?? 120, style: { width: "110px" }, "aria-label": "Longest message in seconds" });
-  const opNumber = h("input", { class: "input", value: s.voicemail_number || "", placeholder: st.voicemail_number || "found from call forwarding", inputmode: "tel", "aria-label": "Operator voicemail number" });
+  const opNumber = h("input", { class: "input", value: s.voicemail_number || "", placeholder: st.voicemail_number || "the number you call to listen", inputmode: "tel", "aria-label": "Operator voicemail number" });
   const greetPlayer = player("/api/voicemail/greeting", "Your greeting");
   return h("div", {},
     h("h1", { text: "Voicemail" }),
@@ -649,7 +722,12 @@ function voicemail() {
             op ? h("span", { class: "faint small", text: "· " + fmtTime(op.time, true) }) : null),
           h("button", { class: "btn", disabled: !st.voicemail_number, onclick: () => act(() => POST("/api/voicemail/call"), r => `Calling ${r.number}`).then(() => setTimeout(refreshState, 600)) }, icon("phone"), "Listen (call voicemail)"),
           h("label", { class: "field" }, "Voicemail number", h("div", { class: "row" }, opNumber,
-            h("button", { class: "btn sm", onclick: async () => { const r = await act(() => POST("/api/settings", { voicemail_number: opNumber.value.replace(/[\s.()-]/g, "") }), "Saved"); if (r) { S.settings = r; await refreshState(); renderView(); } } }, "Save")))))));
+            h("button", { class: "btn sm", onclick: async () => { const r = await act(() => POST("/api/settings", { voicemail_number: opNumber.value.replace(/[\s.()-]/g, "") }), "Saved"); if (r) { S.settings = r; await refreshState(); renderView(); } } }, "Save"))),
+          h("div", { class: "faint small", text: {
+            setting: "Your number, set here. Clear it and save to go back to the automatic one.",
+            sim: "From your SIM: your operator put it there.",
+            operator: `${st.network && st.network.operator ? st.network.operator + "'s" : "Your operator's"} usual number. If it's wrong, type the right one here.`,
+          }[st.voicemail_number_from] || "Not known for your operator: type the number you call to listen to your messages." })))));
 }
 
 // ---- events ------------------------------------------------------------------
@@ -730,6 +808,209 @@ async function runAt(cmd) {
 
 // ---- network -----------------------------------------------------------------
 
+function dataSummary(d) {
+  if (!d) return "–";
+  const iface = d.interface || {};
+  if (d.state === "connected") {
+    const detail = [iface.name, iface.ipv4 || d.carrier_ipv4].filter(Boolean).join(" · ");
+    return detail ? `Connected (${detail})` : "Connected";
+  }
+  if (d.state === "no_ip") return "Waiting for IP";
+  if (d.state === "disabled") {
+    const mode = d.usbnet === "rmnet/qmi" ? "QMI" : d.usbnet ? d.usbnet.toUpperCase() : "";
+    return mode ? `Off (${mode} mode)` : "Off";
+  }
+  if (d.state === "offline") return "Offline";
+  return "–";
+}
+
+function dataCard() {
+  const d = S.data || (S.state && S.state.data);
+  const st = S.state || {};
+  const iface = (d && d.interface) || null;
+  const isEcm = !!(d && d.usbnet === "ecm");
+  const busy = S.dataBusy;
+  const tags = [];
+  if (!d) tags.push(h("span", { class: "tag", text: "Loading…" }));
+  else if (d.state === "connected") {
+    tags.push(h("span", { class: "tag good", text: "Connected" }));
+    tags.push(iface && iface.is_default_route
+      ? h("span", { class: "tag ui", text: "Primary route" })
+      : h("span", { class: "tag", text: "Standby" }));
+  } else if (d.state === "no_ip") tags.push(h("span", { class: "tag warn", text: "Waiting for IP" }));
+  else if (d.state === "disabled") tags.push(h("span", { class: "tag", text: "Off" }));
+  else tags.push(h("span", { class: "tag", text: "Offline" }));
+
+  const actions = [];
+  if (d && !isEcm) {
+    actions.push(h("button", { class: "btn sm primary", disabled: busy || !st.modem, onclick: () => {
+      if (!confirm("Enable mobile internet (USB Ethernet)? The modem restarts for about 15 s and any active call ends.")) return;
+      enableData({ restart: true });
+    } }, "Enable Internet"));
+  } else if (isEcm) {
+    actions.push(h("button", { class: "btn sm", disabled: S.dataTesting || busy || d.state !== "connected", onclick: testData },
+      S.dataTesting ? "Testing…" : "Test connection"));
+    actions.push(h("button", { class: "btn sm" + (S.apnOpen ? " primary" : ""), disabled: busy, onclick: () => {
+      S.apnOpen = !S.apnOpen;
+      if (S.apnOpen) S.apnForm = { apn: d.configured_apn || "", pdp: d.pdp || "IPV4V6", auth: "none", user: "", password: "" };
+      renderView();
+    } }, "APN settings"));
+    actions.push(h("button", { class: "btn sm", disabled: busy || !st.modem, onclick: () => {
+      if (!confirm("Disable mobile internet? Switching off USB Ethernet restarts the modem for about 15 s and ends any active call.")) return;
+      disableData();
+    } }, "Disable Internet"));
+  }
+  actions.push(h("button", { class: "btn sm", disabled: busy, onclick: refreshData }, "Refresh"));
+
+  const rows = [];
+  if (d) {
+    const ifaceText = iface && iface.name
+      ? [iface.name, iface.driver].filter(Boolean).join(" · ")
+      : isEcm ? "Waiting for USB Ethernet interface…"
+      : d.usbnet ? `Off (${d.usbnet === "rmnet/qmi" ? "QMI" : d.usbnet} mode)` : "–";
+    const ipv4 = (iface && iface.ipv4) || d.carrier_ipv4;
+    const ipv4Text = ipv4 ? ipv4 + (iface && iface.gateway ? ` (gateway ${iface.gateway})` : "") : "–";
+    const ipv6 = (iface && iface.ipv6) || d.carrier_ipv6;
+    const apnText = d.apn || "network default";
+    const routeText = !iface ? "–"
+      : iface.is_default_route ? "Primary internet route"
+      : iface.default_interface ? `Secondary (default is ${iface.default_interface})` : "Secondary";
+    rows.push(
+      h("dt", { text: "Interface" }), h("dd", { class: iface && iface.name ? "mono" : "", text: ifaceText }),
+      h("dt", { text: "IPv4" }), h("dd", { class: ipv4 ? "mono" : "", text: ipv4Text }),
+    );
+    if (ipv6) rows.push(h("dt", { text: "IPv6" }), h("dd", { class: "mono", text: ipv6 }));
+    rows.push(
+      h("dt", { text: "APN" }), h("dd", { class: d.apn ? "mono" : "", text: apnText }),
+      h("dt", { text: "Route" }), h("dd", { text: routeText }),
+    );
+    const hasUsage = d.usage && (d.usage.tx_bytes != null || d.usage.rx_bytes != null);
+    const usageNode = hasUsage
+      ? h("span", { class: "row wrap" },
+          h("span", { text: `TX ${fmtBytes(d.usage.tx_bytes)} · RX ${fmtBytes(d.usage.rx_bytes)}` }),
+          h("button", { class: "btn sm ghost", disabled: busy, onclick: resetDataUsage }, "Reset"))
+      : iface && (iface.tx_bytes != null || iface.rx_bytes != null)
+        ? h("span", { text: `TX ${fmtBytes(iface.tx_bytes)} · RX ${fmtBytes(iface.rx_bytes)}` })
+        : "–";
+    rows.push(h("dt", { text: "Data usage" }), h("dd", {}, usageNode));
+  }
+
+  let testRow = null;
+  if (S.dataTest) {
+    const t = S.dataTest;
+    const ms = t.latency_ms != null ? ` · ${Math.round(t.latency_ms)} ms` : "";
+    const via = t.interface ? ` via ${t.interface}` : "";
+    testRow = h("div", { class: "row small" },
+      h("span", { class: "dot " + (t.reachable ? "good" : "bad") }),
+      h("span", { text: t.reachable ? `Reachable${ms}${via}` : `Unreachable${t.error ? ": " + t.error : ""}` }));
+  }
+
+  let apnFormEl = null;
+  if (S.apnOpen && isEcm) {
+    const f = S.apnForm || (S.apnForm = { apn: d.configured_apn || "", pdp: d.pdp || "IPV4V6", auth: "none", user: "", password: "" });
+    const apnIn = h("input", { class: "input mono", value: f.apn, placeholder: "Leave blank for operator default", "aria-label": "APN",
+      oninput: e => { f.apn = e.target.value; } });
+    const pdpSel = h("select", { class: "input", style: { width: "auto" }, "aria-label": "IP type",
+      onchange: e => { f.pdp = e.target.value; } },
+      ["IPV4V6", "IP", "IPV6"].map(v => h("option", { value: v, text: v, selected: f.pdp === v })));
+    const userIn = h("input", { class: "input", value: f.user, placeholder: "Username", "aria-label": "APN username",
+      oninput: e => { f.user = e.target.value; } });
+    const passIn = h("input", { class: "input", type: "password", value: f.password, placeholder: "Password", "aria-label": "APN password",
+      oninput: e => { f.password = e.target.value; } });
+    const credsRow = h("div", { class: "row wrap", hidden: f.auth === "none" },
+      h("label", { class: "field grow" }, "Username", userIn),
+      h("label", { class: "field grow" }, "Password", passIn));
+    const authSel = h("select", { class: "input", style: { width: "auto" }, "aria-label": "Authentication",
+      onchange: e => { f.auth = e.target.value; credsRow.hidden = f.auth === "none"; } },
+      [["none", "None"], ["pap", "PAP"], ["chap", "CHAP"], ["pap_chap", "PAP / CHAP"]].map(([v, label]) =>
+        h("option", { value: v, text: label, selected: f.auth === v })));
+    apnFormEl = h("div", { class: "subcard stack apn-form" },
+      h("div", { class: "row wrap", style: { alignItems: "flex-end" } },
+        h("label", { class: "field grow" }, "APN", apnIn),
+        h("label", { class: "field" }, "IP type", pdpSel),
+        h("label", { class: "field" }, "Auth", authSel)),
+      credsRow,
+      h("div", { class: "row wrap" },
+        h("button", { class: "btn sm primary", disabled: busy || !st.modem, onclick: () => {
+          if (!confirm("Apply APN settings? The modem restarts for about 15 s and any active call ends.")) return;
+          const body = { apn: f.apn.trim(), pdp: f.pdp, auth: f.auth, restart: true };
+          if (f.auth !== "none") { body.user = f.user; body.password = f.password; }
+          enableData(body);
+        } }, "Apply APN"),
+        h("button", { class: "btn sm ghost", onclick: () => { S.apnOpen = false; renderView(); } }, "Cancel")));
+  }
+
+  let noteEl = null;
+  if (d) {
+    if (!isEcm) {
+      noteEl = h("p", { class: "faint small", style: { margin: 0 },
+        text: "Enabling switches the modem to CDC-ECM, a standard USB network adapter macOS and Linux drive natively without extra drivers." });
+    } else if (d.platform === "darwin" && d.state === "connected") {
+      const svc = (iface && iface.service_name) || "EC25-EUX";
+      noteEl = h("p", { class: "faint small", style: { margin: 0 },
+        text: `macOS uses its built-in AppleUserECM driver. Adjust ${svc} vs Wi-Fi priority in System Settings → Network → Set Service Order.` });
+    } else if (d.platform === "linux" && d.linux && (!d.linux.udev_installed || d.linux.modem_manager_active)) {
+      noteEl = h("p", { class: "faint small", style: { margin: 0 } },
+        "On Linux, run ", h("span", { class: "mono", text: "sudo koppar-lte-modem data install-linux" }),
+        " so ModemManager doesn't interfere and permissions work.");
+    }
+  }
+
+  return h("section", { class: "card stack", style: { marginBottom: "14px" } },
+    h("div", { class: "spread", style: { flexWrap: "wrap" } },
+      h("div", { class: "row wrap" }, h("h2", { text: "Internet", style: { marginBottom: 0 } }), ...tags),
+      h("div", { class: "row wrap" }, ...actions)),
+    busy ? h("div", { class: "row small muted" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Switching mobile internet… the modem restarts for ~15 s.") : null,
+    testRow,
+    d ? h("dl", { class: "kv" }, rows) : h("div", { class: "faint small", text: "Loading…" }),
+    apnFormEl,
+    noteEl);
+}
+
+async function refreshData() {
+  const r = await act(() => GET("/api/data"));
+  if (r) { S.data = r; if (S.state) S.state.data = r; renderTop(); renderView(); }
+}
+async function enableData(body) {
+  S.dataBusy = true; S.dataTest = null; renderView();
+  toast(body.apn !== undefined ? "Applying APN settings…" : "Enabling mobile internet… the modem restarts for ~15 s");
+  const r = await act(() => POST("/api/data/enable", { restart: true, ...body }));
+  S.dataBusy = false;
+  if (r) {
+    S.apnOpen = false;
+    toast(r.restarted ? "Modem restarting… USB Ethernet comes up in ~15 s" : r.reattached ? "APN applied, data reconnected" : "Mobile internet updated");
+    if (!r.restarted) { await refreshState(); await refreshData(); }
+    else renderView();
+  } else {
+    renderView();
+  }
+}
+async function disableData() {
+  S.dataBusy = true; S.dataTest = null; S.apnOpen = false; renderView();
+  toast("Disabling mobile internet… the modem restarts for ~15 s");
+  const r = await act(() => POST("/api/data/disable", { restart: true }));
+  S.dataBusy = false;
+  if (r) {
+    toast(r.restarted ? "Modem restarting… mobile internet will be off in ~15 s" : "Mobile internet is already off");
+    if (!r.restarted) { await refreshState(); await refreshData(); }
+    else renderView();
+  } else {
+    renderView();
+  }
+}
+async function testData() {
+  S.dataTesting = true; S.dataTest = null; renderView();
+  const r = await act(() => POST("/api/data/test", {}));
+  S.dataTesting = false;
+  if (r) S.dataTest = r;
+  renderView();
+}
+async function resetDataUsage() {
+  if (!confirm("Reset the modem's data usage counters to zero?")) return;
+  const r = await act(() => POST("/api/data/reset-usage", {}), "Data usage reset");
+  if (r) await refreshData();
+}
+
 const METRICS = { rsrp: ["RSRP", " dBm"], rsrq: ["RSRQ", " dB"], sinr: ["SINR", " dB"], rssi: ["RSSI", " dBm"] };
 function network() {
   const pts = S.signal.map((r, i) => ({ x: new Date(r.time).getTime() || i, y: r[S.metric], label: fmtTime(r.time) }));
@@ -737,7 +1018,8 @@ function network() {
   const ussdIn = h("input", { class: "input mono", placeholder: "*#100#", "aria-label": "USSD code", onkeydown: e => { if (e.key === "Enter") ussd(e.target.value); } });
   return h("div", {},
     h("h1", { text: "Network" }),
-    h("p", { class: "lede", text: "What a phone hides: the cell you're on, its neighbours, signal history, every operator in range, and USSD codes." }),
+    h("p", { class: "lede", text: "Mobile internet, the cell you're on, its neighbours, signal history, every operator in range, and USSD codes." }),
+    dataCard(),
     h("section", { class: "card", style: { marginBottom: "14px" } },
       h("div", { class: "spread", style: { marginBottom: "8px" } },
         h("div", { class: "row" }, Object.entries(METRICS).map(([k, [label]]) => h("button", { class: "btn sm" + (S.metric === k ? " primary" : ""), onclick: () => { S.metric = k; renderView(); } }, label))),
@@ -939,8 +1221,10 @@ function notifyDesktop(title, body) {
   try { new Notification(title, { body, tag: title }); } catch (e) { /* ignore */ }
 }
 async function onEvent(ev) {
+  const typingApn = () => S.view === "network" && document.activeElement && document.activeElement.closest(".apn-form");
   if (ev.ui) {
-    if (ev.event === "signal") { if (S.state) S.state.signal = ev; S.signal.push({ ...ev, time: new Date().toISOString() }); renderTop(); if (S.view === "overview" || S.view === "network") renderView(); }
+    if (ev.event === "signal") { if (S.state) S.state.signal = ev; S.signal.push({ ...ev, time: new Date().toISOString() }); renderTop(); if ((S.view === "overview" || S.view === "network") && !typingApn()) renderView(); }
+    else if (ev.event === "data") { const { event, ui, ...rest } = ev; S.data = rest; if (S.state) S.state.data = rest; renderTop(); if ((S.view === "overview" || S.view === "network") && !typingApn()) renderView(); }
     else if (ev.event === "at") { S.atlog.push({ ...ev, time: new Date().toISOString() }); if (S.view === "console") renderView(); }
     else if (ev.event === "message") {
       toast(`Text from ${ev.name || ev.number}: ${ev.text}`);
@@ -948,7 +1232,7 @@ async function onEvent(ev) {
       await loadThreads();
       if (S.view === "messages" && S.sel === ev.number) S.convo = await GET("/api/messages?number=" + encodeURIComponent(ev.number));
       renderNav(); if (S.view === "messages") renderView();
-    } else if (ev.event === "scan") { const { event, ui, ...st } = ev; S.scan = st; if (S.view === "network") renderView();
+    } else if (ev.event === "scan") { const { event, ui, ...st } = ev; S.scan = st; if (S.view === "network" && !typingApn()) renderView();
       if (st.state === "done") toast(`Scan done: ${st.operators.length} operator${st.operators.length === 1 ? "" : "s"}`);
     } else if (ev.event === "voicemail_heard") { await refreshState(); renderNav(); if (S.view === "voicemail") { S.voicemails = await GET("/api/voicemail"); renderView(); }
     } else if (ev.event === "module_power") { refreshState();
@@ -959,7 +1243,7 @@ async function onEvent(ev) {
   S.events.unshift({ id: ev.id, time: ev.time, event: ev.event, data: Object.fromEntries(Object.entries(ev).filter(([k]) => !["id", "time", "event"].includes(k))) });
   if (S.events.length > 1000) S.events.length = 1000;
   if (["ring", "incoming_call", "call_state", "call_ended", "call_audio", "ready", "module_on", "module_off", "network",
-       "modem_disconnected", "board_disconnected", "module_switched_off"].includes(ev.event)) refreshState();
+       "modem_disconnected", "board_disconnected", "module_switched_off", "data_configured"].includes(ev.event)) refreshState();
   if (ev.event === "incoming_call") { S.callMin = false; notifyDesktop("Incoming call", nameOf(ev.number)); }
   if (ev.event === "voicemail") { toast(`New voicemail from ${nameOf(ev.number)}`); await refreshState(); renderNav(); if (S.view === "voicemail") { S.voicemails = await GET("/api/voicemail"); renderView(); } }
   if (ev.event === "voicemail_waiting" && ev.active) toast("Your operator's voicemail has new messages");

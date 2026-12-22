@@ -1,0 +1,21 @@
+# Koppar LTE modem udev rules (Linux).
+#
+# Grants dialout / logged-in desktop users (uaccess) access to the RP2040 board
+# control port and Quectel EC25 USB interfaces, and instructs ModemManager to
+# ignore both devices so it does not compete with koppar-lte-modem over
+# /dev/ttyUSB2 or the CDC-ECM network adapter.
+#
+# Linux's built-in `option` and `cdc_ether` kernel drivers handle AT serial
+# ports and CDC-ECM LTE internet automatically once EC25 is in ECM mode.
+
+ACTION!="add|change|move|bind", GOTO="koppar_lte_modem_end"
+
+# Koppar RP2040 board (VID 1209, PID 0001)
+SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="0001", MODE="0660", GROUP="dialout", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", MODE="0660", GROUP="dialout", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Quectel EC25 LTE module (VID 2c7c, PID 0125)
+SUBSYSTEM=="usb", ATTR{idVendor}=="2c7c", ATTR{idProduct}=="0125", MODE="0660", GROUP="dialout", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2c7c", ATTRS{idProduct}=="0125", MODE="0660", GROUP="dialout", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+LABEL="koppar_lte_modem_end"

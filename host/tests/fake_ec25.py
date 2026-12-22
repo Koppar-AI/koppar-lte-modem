@@ -96,6 +96,11 @@ class FakeEC25:
         self.cscs = "IRA"
         self.csmp = "17,167,0,0"
         self.qdai = "3,0,0,4,0,0,1,1"
+        self.usbnet = 0                       # 0=rmnet/qmi, 1=ecm
+        self.apn = ""
+        self.pdp = "IPV4V6"
+        self.tx_bytes = 12345
+        self.rx_bytes = 67890
         self.cpin = "+CPIN: READY"            # or a final result, e.g. "+CME ERROR: 10"
         self.calls: list[tuple] = []          # (idx, dir, stat, number)
         self.received: list[str] = []         # every command line
@@ -213,6 +218,44 @@ class FakeEC25:
             self.send("OK")
         elif c == 'AT+QURCCFG="URCPORT"':
             self.send('+QURCCFG: "urcport","usbat"', "OK")
+        elif c == 'AT+QCFG="USBNET"':
+            self.send(f'+QCFG: "usbnet",{self.usbnet}', "OK")
+        elif c.startswith('AT+QCFG="USBNET",'):
+            self.usbnet = int(cmd.split(",", 1)[1].strip())
+            self.send("OK")
+        elif c == "AT+CGDCONT?":
+            self.send(f'+CGDCONT: 1,"{self.pdp}","{self.apn}","0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0",0,0,0,0', "OK")
+        elif c.startswith("AT+CGDCONT=1,"):
+            parts = [p.strip().strip('"') for p in cmd.split("=", 1)[1].split(",")]
+            if len(parts) >= 3:
+                self.pdp, self.apn = parts[1], parts[2]
+            self.send("OK")
+        elif c.startswith("AT+QICSGP=1,"):
+            self.send("OK")
+        elif c == "AT+CGACT?":
+            self.send("+CGACT: 1,1", "OK")
+        elif c == "AT+CGPADDR":
+            self.send('+CGPADDR: 1,"10.0.0.1,32.1.13.184.0.0.0.0.0.0.0.0.0.0.0.1"', "OK")
+        elif c == "AT+CGCONTRDP":
+            active_apn = self.apn or "internet"
+            self.send(
+                f'+CGCONTRDP: 1,5,{active_apn},10.0.0.1,32.1.13.184.0.0.0.0.0.0.0.0.0.0.0.1, '
+                f'254.128.0.0.0.0.0.0.0.0.0.0.0.0.0.1,198.51.100.53 32.1.13.184.0.0.0.0.0.0.0.0.0.0.0.83,'
+                f'198.51.100.54 32.1.13.184.0.0.0.0.0.0.0.0.0.0.0.84',
+                "OK",
+            )
+        elif c == "AT+QNETDEVSTATUS?":
+            if self.usbnet == 1:
+                self.send("+QNETDEVSTATUS: 1,2,4,1", "+QNETDEVSTATUS: 1,2,6,1", "OK")
+            else:
+                self.send("OK")
+        elif c == "AT+QGDCNT?":
+            self.send(f"+QGDCNT: {self.tx_bytes},{self.rx_bytes}", "OK")
+        elif c == "AT+QGDCNT=0":
+            self.tx_bytes = self.rx_bytes = 0
+            self.send("OK")
+        elif c in ("AT+CFUN=0", "AT+CFUN=1", "AT+CFUN=1,1"):
+            self.send("OK")
         elif c.startswith("AT+CMGS="):
             if self.cmgf != 1:                  # what the real module answers in PDU mode
                 self.send("+CMS ERROR: 304")

@@ -50,7 +50,10 @@ static bool enabled;
 static uint offset_prog;
 static uint32_t rate_last_frames;
 static absolute_time_t rate_next;
+static uint64_t rate_last_us;
 static uint32_t rate_fps;
+static bool active;                    // call audio flowing (with hysteresis, see pcm_task)
+static uint8_t bad_windows;
 
 static inline uint32_t ring_count(const ring_t *r) { return r->head - r->tail; }
 
@@ -122,6 +125,7 @@ void pcm_init(void) {
     irq_set_exclusive_handler(PIO0_IRQ_0, pcm_irq);
     irq_set_priority(PIO0_IRQ_0, PICO_HIGHEST_IRQ_PRIORITY);
     rate_next = make_timeout_time_ms(100);
+    rate_last_us = time_us_64();
 }
 
 void pcm_enable(bool on) {
@@ -134,11 +138,15 @@ void pcm_enable(bool on) {
         pio_sm_put(PCM_PIO, PCM_SM, 0);    // first frame: silence
         pio_sm_set_enabled(PCM_PIO, PCM_SM, true);
         irq_set_enabled(PIO0_IRQ_0, true);
+        rate_last_frames = stats.frames;    // the first window starts now
+        rate_last_us = time_us_64();
     } else {
         irq_set_enabled(PIO0_IRQ_0, false);
         pio_sm_set_enabled(PCM_PIO, PCM_SM, false);
         pio_sm_clear_fifos(PCM_PIO, PCM_SM);
         rate_fps = 0;
+        active = false;
+        bad_windows = 0;
     }
 }
 
@@ -147,15 +155,31 @@ bool pcm_enabled(void) { return enabled; }
 void pcm_task(void) {
     if (absolute_time_diff_us(rate_next, get_absolute_time()) < 0) return;
     rate_next = make_timeout_time_ms(100);
+    // The frame rate over the time that really passed: this runs from the main
+    // loop, which a busy call (two USB audio streams, the control port) delays
+    // by tens of ms. Counting over an assumed 100 ms then read 8.8 kHz+, outside
+    // the band, and dropped live call audio for ~100 ms at a time.
+    uint64_t now = time_us_64();
     uint32_t f = stats.frames;
-    rate_fps = (f - rate_last_frames) * 10u;
+    uint64_t dt = now - rate_last_us;
+    rate_fps = dt ? (uint32_t)((uint64_t)(f - rate_last_frames) * 1000000u / dt) : 0;
     rate_last_frames = f;
+    rate_last_us = now;
+    // Within 10 % of the nominal rate: a real clock, not a floating input. Start at
+    // once; stop only after two bad windows in a row (and count it if frames were
+    // still coming, which means the measurement, not the call, went wrong).
+    bool good = rate_fps > KOPPAR_SAMPLE_RATE * 9u / 10u && rate_fps < KOPPAR_SAMPLE_RATE * 11u / 10u;
+    if (good) {
+        active = true;
+        bad_windows = 0;
+    } else if (active && ++bad_windows >= 2) {
+        active = false;
+        bad_windows = 0;
+        if (rate_fps > KOPPAR_SAMPLE_RATE / 2u) stats.active_drops++;
+    }
 }
 
-bool pcm_active(void) {
-    // Within 10 % of the nominal rate: a real clock, not a floating input.
-    return rate_fps > KOPPAR_SAMPLE_RATE * 9u / 10u && rate_fps < KOPPAR_SAMPLE_RATE * 11u / 10u;
-}
+bool pcm_active(void) { return active; }
 
 uint32_t pcm_frame_rate(void) { return rate_fps; }
 
