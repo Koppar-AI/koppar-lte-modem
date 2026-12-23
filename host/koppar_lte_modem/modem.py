@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable
 
 from . import pdu
-from .at import ATClosed, ATError
+from .at import ATClosed, ATError, RedactedCommand
 
 ATFunc = Callable[..., list]
 
@@ -404,7 +404,7 @@ class Modem:
             return SIM_ERRORS.get(err, err)
 
     def enter_pin(self, pin: str) -> None:
-        self.at(f'AT+CPIN="{pin}"', timeout=10)
+        self.at(RedactedCommand(f'AT+CPIN="{pin}"', 'AT+CPIN="***"'), timeout=10)
 
     def signal(self) -> dict:
         d: dict = {}
@@ -644,7 +644,15 @@ class Modem:
             auth_num = {"none": 0, "pap": 1, "chap": 2, "pap_chap": 3}[auth]
             explicit_auth = bool(user or password or auth != "none")
             try:
-                self.at(f'AT+QICSGP=1,{ip_type},"{apn}","{user}","{password}",{auth_num}')
+                if password:
+                    self.at(
+                        RedactedCommand(
+                            f'AT+QICSGP=1,{ip_type},"{apn}","{user}","{password}",{auth_num}',
+                            f'AT+QICSGP=1,{ip_type},"{apn}","{user}","***",{auth_num}',
+                        )
+                    )
+                else:
+                    self.at(f'AT+QICSGP=1,{ip_type},"{apn}","{user}","",{auth_num}')
             except ATError:
                 if explicit_auth:
                     raise

@@ -24,7 +24,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from .at import ATChannel, ATError, ATTimeout
+from .at import ATChannel, ATError, ATTimeout, RedactedCommand
 from .board import Board, BoardError, BoardGone
 from .link import socket_path
 from .daemon_ui import UIMixin, VoicemailMixin
@@ -334,8 +334,10 @@ class Daemon(UIMixin, VoicemailMixin):
         if op == "at":
             if not (self.at and self.at.alive):
                 return {"ok": False, "error": "modem not connected (yet)"}
+            raw_cmd = req["cmd"]
+            cmd = RedactedCommand(raw_cmd, req["display"]) if "display" in req else raw_cmd
             try:
-                lines = self.at_logged(req["cmd"], timeout=float(req.get("timeout", 5)), data=req.get("data"),
+                lines = self.at_logged(cmd, timeout=float(req.get("timeout", 5)), data=req.get("data"),
                                        source="cli")
                 return {"ok": True, "lines": lines}
             except ATTimeout as e:

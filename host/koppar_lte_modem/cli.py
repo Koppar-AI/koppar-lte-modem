@@ -567,6 +567,8 @@ def cmd_audio(args, link):
         audio.record_file(args.file, args.seconds)
         print(f"wrote {args.file}")
     elif args.action == "bridge":
+        if getattr(args, "worker", False):
+            sys.exit(audio.bridge_worker(record_path=getattr(args, "record", None)))
         print("headset mode: your mic -> call, call -> your speakers. Ctrl-C to stop.")
         audio.bridge()
     elif args.action == "mode":
@@ -660,7 +662,9 @@ def build_parser() -> argparse.ArgumentParser:
     x = ss.add_parser("record", help="record the call to a WAV")
     x.add_argument("file")
     x.add_argument("-s", "--seconds", type=float, default=10.0)
-    ss.add_parser("bridge", help="headset mode: your mic and speakers on the call")
+    x = ss.add_parser("bridge", help="headset mode: your mic and speakers on the call")
+    x.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    x.add_argument("--record", default=None, help=argparse.SUPPRESS)
     x = ss.add_parser("mode", help="firmware audio route: pcm | loopback | tone")
     x.add_argument("mode", nargs="?", choices=["pcm", "loopback", "tone"])
     s.set_defaults(fn=cmd_audio)
@@ -697,7 +701,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.WARNING - 10 * args.verbose, format="%(asctime)s %(name)s %(message)s")
-    if args.fn in (cmd_daemon, cmd_events) or (args.fn is cmd_data and args.action in ("test", "install-linux")):
+    if (args.fn in (cmd_daemon, cmd_events)
+            or (args.fn is cmd_data and args.action in ("test", "install-linux"))
+            or (args.fn is cmd_audio and args.action == "bridge")):
         return args.fn(args, None)
     link = Link.open(use_daemon=not args.direct)
     try:

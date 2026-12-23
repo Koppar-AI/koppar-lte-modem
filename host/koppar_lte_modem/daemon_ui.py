@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import re
 import shutil
 import subprocess
@@ -19,7 +20,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-from .at import ATError
+from .at import ATError, RedactedCommand, redact_at
+from .audio import Recorder as _Recorder
 from .modem import split_fields, ucs2_decode
 from .store import Store, data_dir, private_dir
 from . import net, web
@@ -67,35 +69,15 @@ VOICEMAIL_LISTEN = {
 }
 
 
-class _Recorder:
-    """Both sides of a bridged call, mixed to one mono WAV when it stops."""
-
-    def __init__(self, path: Path, rate: int):
-        self.path, self.rate = path, rate
-        self.up: list = []
-        self.down: list = []
-        self.lock = threading.Lock()
-
-    def tap(self, direction: str, samples) -> None:
-        with self.lock:
-            (self.up if direction == "up" else self.down).append(samples)
-
-    def save(self) -> str | None:
-        import numpy as np
-        from .audio import write_wav
-
-        with self.lock:
-            up = np.concatenate(self.up) if self.up else np.zeros(0, np.float32)
-            down = np.concatenate(self.down) if self.down else np.zeros(0, np.float32)
-        n = max(len(up), len(down))
-        if n == 0:
-            return None
-        mix = np.zeros(n, np.float32)
-        mix[:len(up)] += up * 0.5
-        mix[:len(down)] += down * 0.5
-        private_dir(self.path.parent)
-        write_wav(str(self.path), mix, self.rate)
-        return str(self.path)
+def _default_bridge_cmd(record_path: Path | None = None) -> list[str]:
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "audio", "bridge", "--worker"]
+    else:
+        cmd = [sys.executable, "-c", "from koppar_lte_modem.cli import main; main()",
+               "audio", "bridge", "--worker"]
+    if record_path is not None:
+        cmd += ["--record", str(record_path)]
+    return cmd
 
 
 class UIMixin:
@@ -117,6 +99,14 @@ class UIMixin:
         self.call_id: int | None = None
         self.call_answered = False
         self._no_mac_audio = False           # "answer without the Mac's audio" for this call
+        self._bridge_lock = threading.Lock()
+        self._bridge_proc: subprocess.Popen | None = None
+        self._bridge_reader: threading.Thread | None = None
+        self._bridge_recording: str | None = None
+        self._bridge_result: dict = {}
+        self._bridge_stopping = False
+        self._bridge_stop_timeout = 2.0
+        self._bridge_cmd_fn = None           # tests can swap in a fake worker
         self._bridge_stop: threading.Event | None = None
         self._bridge_thread: threading.Thread | None = None
         self._recorder: _Recorder | None = None
@@ -141,28 +131,30 @@ class UIMixin:
 
     # ---- AT with a log -----------------------------------------------------
 
-    def at_logged(self, cmd: str, timeout: float = 5.0, data: str | None = None, source: str | None = None):
+    def at_logged(self, cmd: str | RedactedCommand, timeout: float = 5.0, data: str | None = None, source: str | None = None):
+        display = cmd.display if isinstance(cmd, RedactedCommand) else redact_at(cmd)
         if not (self.at and self.at.alive):
-            raise ATError(cmd, "modem not connected (yet)")
+            raise ATError(display, "modem not connected (yet)")
         source = source or getattr(self._tl, "source", None) or "daemon"
         t0 = time.monotonic()
         try:
             lines = self.at.command(cmd, timeout=timeout, data=data)
-            self._log_at(source, cmd, lines, True, None, t0)
+            self._log_at(source, display, lines, True, None, t0)
             return lines
         except ATError as e:
-            self._log_at(source, cmd, e.lines, False, e.result, t0)
+            self._log_at(source, display, e.lines, False, e.result, t0)
             raise
 
     def _log_at(self, source, cmd, lines, ok, error, t0) -> None:
         ms = int((time.monotonic() - t0) * 1000)
+        safe_lines = [redact_at(l) for l in lines]
         try:
-            rid = self.store.add_at(source, cmd, lines, ok, error, ms)
+            rid = self.store.add_at(source, cmd, safe_lines, ok, error, ms)
         except Exception as e:                       # never let logging break a command
             log.warning("AT log: %s", e)
             return
         if source != "poll":
-            self.push("at", id=rid, source=source, cmd=cmd, lines=lines, ok=ok, error=error, ms=ms)
+            self.push("at", id=rid, source=source, cmd=cmd, lines=safe_lines, ok=ok, error=error, ms=ms)
 
     def _modem_at(self, cmd, timeout=5.0, data=None):
         return self.at_logged(cmd, timeout, data)
@@ -355,65 +347,208 @@ class UIMixin:
             self.ui_bridge(True)
 
     def ui_hangup(self) -> None:
-        self.modem_call(lambda m: m.hangup())
-        self._stop_bridge()
+        try:
+            self.modem_call(lambda m: m.hangup())
+        finally:
+            self._stop_bridge()
+
+    def _recording_path(self) -> Path:
+        name = time.strftime("%Y%m%d-%H%M%S") + (f"-call{self.call_id}" if self.call_id else "") + ".wav"
+        return data_dir() / "recordings" / name
+
+    @staticmethod
+    def _close_bridge_pipes(proc: subprocess.Popen) -> None:
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
     def ui_bridge(self, on: bool, record: bool = False) -> dict:
         if not on:
             return {"bridge": False, "recording": self._stop_bridge()}
-        if self._bridge_thread and self._bridge_thread.is_alive():
-            if record and self._recorder is None:
-                self._recorder = self._new_recorder()
-            return {"bridge": True, "recording": self._recorder is not None}
-        from . import audio
-        try:
-            _, _, rate = audio.find_device()
-        except Exception as e:
-            raise web.ApiError(503, f"call audio device not found: {e}")
-        self._recorder = self._new_recorder(rate) if record else None
-        self._bridge_stop = threading.Event()
+        failed_err: str | None = None
+        proc: subprocess.Popen | None = None
+        reader: threading.Thread | None = None
+        with self._bridge_lock:
+            if self._bridge_proc is not None and self._bridge_proc.poll() is None:
+                if record and self._bridge_recording is None:
+                    path = self._recording_path()
+                    try:
+                        assert self._bridge_proc.stdin is not None
+                        self._bridge_proc.stdin.write(json.dumps({"cmd": "record", "path": str(path)}) + "\n")
+                        self._bridge_proc.stdin.flush()
+                        self._bridge_recording = str(path)
+                    except OSError as e:
+                        log.error("audio bridge record: %s", e)
+                return {"bridge": True, "recording": self._bridge_recording is not None}
 
-        def run():
+            rec_path = self._recording_path() if record else None
+            cmd = (self._bridge_cmd_fn or _default_bridge_cmd)(rec_path)
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+            ready: queue.Queue = queue.Queue()
+            result: dict = {}
+
+            def read_stdout():
+                signaled = False
+                assert proc.stdout is not None
+                try:
+                    for line in proc.stdout:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            msg = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        ev = msg.get("event")
+                        if ev in ("started", "error") and not signaled:
+                            signaled = True
+                            ready.put(msg)
+                        elif ev == "stopping":
+                            result["stats"] = msg.get("stats")
+                            result["recording"] = msg.get("recording")
+                        elif ev == "record_error":
+                            log.error("saving recording: %s", msg.get("error"))
+                        elif ev == "error":
+                            result["error"] = msg.get("error")
+                finally:
+                    if not signaled:
+                        ready.put({"event": "error", "error": "audio worker exited before starting"})
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                    with self._bridge_lock:
+                        unexpected = self._bridge_proc is proc and not self._bridge_stopping
+                        if unexpected:
+                            self._bridge_proc = None
+                            self._bridge_reader = None
+                            self._bridge_recording = None
+                            self._bridge_result = {}
+                    if unexpected:
+                        if proc.stdin is not None:
+                            try:
+                                proc.stdin.close()
+                            except OSError:
+                                pass
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                            try:
+                                proc.wait(timeout=1.0)
+                            except Exception:
+                                proc.poll()
+                        except Exception:
+                            proc.poll()
+                        err = result.get("error")
+                        if err:
+                            log.error("audio bridge: %s", err)
+                        self.push("bridge", on=False, **({"error": err} if err else {}))
+
+            reader = threading.Thread(target=read_stdout, name="koppar-bridge-io", daemon=True)
+            reader.start()
             try:
-                stats = audio.bridge(self._bridge_stop, tap=lambda d, x: self._recorder and self._recorder.tap(d, x))
-                # How the jitter buffers coped: non-zero underruns mean the caller (down)
-                # or you (up) heard gaps. Shown on the Events page.
-                self.emit("mac_audio_stats", up_underruns=stats["up"]["underruns"], up_drops=stats["up"]["drops"],
-                          down_underruns=stats["down"]["underruns"], down_drops=stats["down"]["drops"])
-            except Exception as e:
-                log.error("audio bridge: %s", e)
-                self.push("bridge", on=False, error=str(e))
-        self._bridge_thread = threading.Thread(target=run, name="koppar-bridge", daemon=True)
-        self._bridge_thread.start()
+                first = ready.get(timeout=5.0)
+            except queue.Empty:
+                first = {"event": "error", "error": "audio worker timed out starting"}
+            if first.get("event") == "started":
+                self._bridge_proc = proc
+                self._bridge_reader = reader
+                self._bridge_recording = str(rec_path) if record else None
+                self._bridge_result = result
+                self._bridge_stopping = False
+            else:
+                failed_err = first.get("error", "unknown error")
+        if failed_err is not None:
+            assert proc is not None and reader is not None
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            reader.join(timeout=1.0)
+            self._close_bridge_pipes(proc)
+            raise web.ApiError(503, f"call audio device not found: {failed_err}")
         self.push("bridge", on=True, recording=record)
         return {"bridge": True, "recording": record}
-
-    def _new_recorder(self, rate: int | None = None) -> _Recorder:
-        if rate is None:
-            from . import audio
-            rate = audio.find_device()[2]
-        name = time.strftime("%Y%m%d-%H%M%S") + (f"-call{self.call_id}" if self.call_id else "") + ".wav"
-        return _Recorder(data_dir() / "recordings" / name, rate)
 
     def _stop_bridge(self) -> str | None:
         """Stop the Mac audio and save the recording, if any, linking it to the call.
         Hanging up from the app stops the bridge before "call ended" arrives: the
         recording was saved then and never linked."""
         rec = None
+        stats = None
+        push_off = False
+        with self._bridge_lock:
+            call_id = self.call_id
+            proc = self._bridge_proc
+            reader = self._bridge_reader
+            result = self._bridge_result
+            self._bridge_stopping = True
+            self._bridge_proc = None
+            self._bridge_reader = None
+            self._bridge_recording = None
+            self._bridge_result = {}
+        if proc is not None:
+            push_off = True
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write(json.dumps({"cmd": "stop"}) + "\n")
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=self._bridge_stop_timeout)
+            except subprocess.TimeoutExpired:
+                log.warning("audio bridge pid %d did not stop cleanly; killing", proc.pid)
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+            if reader is not None:
+                reader.join(timeout=1.0)
+            self._close_bridge_pipes(proc)
+            rec = result.get("recording")
+            stats = result.get("stats")
         if self._bridge_stop:
+            push_off = True
             self._bridge_stop.set()
             if self._bridge_thread:
                 self._bridge_thread.join(timeout=3)
             self._bridge_stop = self._bridge_thread = None
-            self.push("bridge", on=False)
         if self._recorder:
             try:
                 rec = self._recorder.save()
             except Exception as e:
                 log.error("saving recording: %s", e)
             self._recorder = None
-            if rec and self.call_id is not None:
-                self.store.call_update(self.call_id, recording=rec)
+        if stats:
+            # How the jitter buffers coped: non-zero underruns mean the caller (down)
+            # or you (up) heard gaps. Shown on the Events page.
+            self.emit("mac_audio_stats", up_underruns=stats["up"]["underruns"], up_drops=stats["up"]["drops"],
+                      down_underruns=stats["down"]["underruns"], down_drops=stats["down"]["drops"])
+        if push_off:
+            self.push("bridge", on=False)
+        if rec and call_id is not None:
+            self.store.call_update(call_id, recording=rec)
         return rec
 
     # ---- the pop-up --------------------------------------------------------------
@@ -667,7 +802,10 @@ class UIMixin:
     def ui_state(self) -> dict:
         with self.sub_lock:
             windows = len(self.ui_subscribers)
-        bridged = bool(self._bridge_thread and self._bridge_thread.is_alive())
+        proc = self._bridge_proc
+        thread = self._bridge_thread
+        bridged = bool((proc is not None and proc.poll() is None)
+                       or (thread is not None and thread.is_alive()))
         return {
             "modem": bool(self.at and self.at.alive),
             "board": self.board is not None,
@@ -683,7 +821,7 @@ class UIMixin:
             "ringing_name": self.store.contact_name(self.ringing_number),
             "call_id": self.call_id,
             "bridge": bridged,
-            "recording": self._recorder is not None,
+            "recording": self._bridge_recording is not None or self._recorder is not None,
             "windows": windows,
             "module_off": self.held_off,
             "module_power": self.module_power,

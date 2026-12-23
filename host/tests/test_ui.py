@@ -276,6 +276,44 @@ def test_recording_survives_hanging_up_from_the_app(daemon):
     assert rec and rec.endswith("t.wav") and os.path.exists(rec)
 
 
+def test_wedged_audio_bridge_is_killed_and_keeps_recording(daemon):
+    # A CoreAudio deadlock in st.stop() must never wedge the daemon or leave the
+    # microphone open: the isolated worker is SIGKILLed and any saved recording
+    # is still linked to the call.
+    import sys
+
+    d, fake = daemon
+    fake.calls = [(1, 1, 0, "+447700900123")]
+    d.emit("incoming_call", number="+447700900123")
+    d.emit("call_state", index=1, direction="in", state="active", number="+447700900123", voice=True)
+
+    fake_worker = (
+        "import json, os, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "rec = sys.argv[1]; "
+        "print(json.dumps({'event': 'started', 'rate': 8000, 'recording': True}), flush=True); "
+        "sys.stdin.readline(); "
+        "os.makedirs(os.path.dirname(rec), exist_ok=True); "
+        "open(rec, 'wb').write(b'RIFF....WAVE'); "
+        "print(json.dumps({'event': 'stopping', 'recording': rec, "
+        "'stats': {'up': {'underruns': 0, 'drops': 0}, 'down': {'underruns': 0, 'drops': 0}}}), flush=True); "
+        "time.sleep(60)"
+    )
+    d._bridge_stop_timeout = 0.25
+    d._bridge_cmd_fn = lambda rec_path: [sys.executable, "-c", fake_worker, str(rec_path)]
+
+    r = d.ui_bridge(True, record=True)
+    assert r == {"bridge": True, "recording": True}
+    proc = d._bridge_proc
+    assert proc is not None and proc.poll() is None
+
+    d.ui_hangup()
+    assert proc.poll() is not None                      # force-killed, not wedged
+    assert d.ui_state()["bridge"] is False
+    rec = d.store.calls()[0]["recording"]
+    assert rec and os.path.exists(rec)
+
+
 def test_data_api(daemon, monkeypatch):
     from koppar_lte_modem import net
 

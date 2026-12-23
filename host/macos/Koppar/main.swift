@@ -369,6 +369,11 @@ final class Daemon {
         p.terminate()                                 // SIGTERM: it powers nothing off, just lets go
         let deadline = Date().addingTimeInterval(5)
         while p.isRunning && Date() < deadline { usleep(50_000) }
+        if p.isRunning {
+            kill(p.processIdentifier, SIGKILL)
+            let killDeadline = Date().addingTimeInterval(1)
+            while p.isRunning && Date() < killDeadline { usleep(50_000) }
+        }
     }
 }
 

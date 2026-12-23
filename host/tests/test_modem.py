@@ -301,3 +301,36 @@ def test_data_ecm_and_interface_discovery(rig, tmp_path):
     found = net._find_linux_interface(sys_net=sys_net)
     assert found and found["name"] == "usb0" and found["driver"] == "cdc_ether" and found["link"] == "up"
 
+
+def test_sensitive_at_commands_not_logged_or_leaked(rig, caplog):
+    import logging
+
+    fake, chan, _ = rig
+    m = Modem(chan.command)
+    with caplog.at_level(logging.DEBUG, logger="koppar_lte_modem.at"):
+        m.data_setup(apn="internet", pdp="IPV4V6", user="alice", password="top-secret-apn-pw", auth="pap")
+        with pytest.raises(ATError) as exc_info:
+            m.enter_pin("9876")
+
+    assert any('AT+QICSGP=1,3,"internet","alice","top-secret-apn-pw",1' == c for c in fake.received)
+    assert any('AT+CPIN="9876"' == c for c in fake.received)
+    assert "top-secret-apn-pw" not in caplog.text
+    assert "9876" not in caplog.text
+    assert "9876" not in str(exc_info.value)
+    assert 'AT+QICSGP=1,3,"internet","alice","***",1' in caplog.text
+
+
+def test_connectivity_rejects_unspecified_bind_ip(monkeypatch):
+    import socket
+    from koppar_lte_modem import net
+
+    def fail_socket(*args, **kwargs):
+        raise AssertionError("socket should not be opened for invalid/unspecified source IP")
+
+    monkeypatch.setattr(socket, "socket", fail_socket)
+    for bad in ("", "0.0.0.0", "::", "not-an-ip"):
+        res = net.check_connectivity(iface="en9", source_ip=bad)
+        assert res["reachable"] is False
+        assert res["error"]
+
+

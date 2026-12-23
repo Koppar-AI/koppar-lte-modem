@@ -7,6 +7,7 @@ connectivity strictly over that interface, and manages Linux udev rules.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -149,13 +150,22 @@ def _parse_macos_ifconfig(text: str) -> dict:
         elif line.startswith("inet ") and ipv4 is None:
             parts = line.split()
             if len(parts) >= 2:
-                ipv4 = parts[1]
+                try:
+                    addr = ipaddress.IPv4Address(parts[1])
+                    if not addr.is_unspecified and not addr.is_loopback:
+                        ipv4 = str(addr)
+                except ValueError:
+                    pass
         elif line.startswith("inet6 ") and ipv6 is None:
             parts = line.split()
             if len(parts) >= 2:
-                addr = parts[1].split("%", 1)[0]
-                if not addr.lower().startswith("fe80:") and addr != "::1":
-                    ipv6 = addr
+                raw_addr = parts[1].split("%", 1)[0]
+                try:
+                    addr = ipaddress.IPv6Address(raw_addr)
+                    if not addr.is_unspecified and not addr.is_link_local and not addr.is_loopback:
+                        ipv6 = str(addr)
+                except ValueError:
+                    pass
 
     return {"link": link, "mac": mac, "mtu": mtu, "ipv4": ipv4, "ipv6": ipv6}
 
@@ -233,8 +243,12 @@ def _find_macos_interface() -> dict | None:
     if not name:
         return None
 
-    _, ifc_out, _ = _run(["ifconfig", name], timeout=2.0)
-    ifc = _parse_macos_ifconfig(ifc_out)
+    rc_ifc, ifc_out, _ = _run(["ifconfig", name], timeout=2.0)
+    ifc = (
+        _parse_macos_ifconfig(ifc_out)
+        if rc_ifc == 0
+        else {"link": None, "mac": None, "mtu": None, "ipv4": None, "ipv6": None}
+    )
 
     _, pkt_out, _ = _run(["ipconfig", "getpacket", name], timeout=2.0)
     pkt = _parse_macos_ipconfig_packet(pkt_out)
@@ -343,11 +357,21 @@ def _find_linux_interface(sys_net: Path = Path("/sys/class/net")) -> dict | None
                     if not local:
                         continue
                     if fam == "inet" and ipv4 is None:
-                        ipv4 = local
+                        try:
+                            addr = ipaddress.IPv4Address(local)
+                            if not addr.is_unspecified and not addr.is_loopback:
+                                ipv4 = str(addr)
+                        except ValueError:
+                            pass
                     elif fam == "inet6" and ipv6 is None:
                         scope = info.get("scope")
-                        if (scope == "global" or scope is None) and not local.lower().startswith("fe80:") and local != "::1":
-                            ipv6 = local
+                        if scope == "global" or scope is None:
+                            try:
+                                addr = ipaddress.IPv6Address(local)
+                                if not addr.is_unspecified and not addr.is_link_local and not addr.is_loopback:
+                                    ipv6 = str(addr)
+                            except ValueError:
+                                pass
         except (ValueError, TypeError):
             pass
 
@@ -407,6 +431,18 @@ def linux_diagnostics() -> dict | None:
 # ---- connectivity test ---------------------------------------------------
 
 
+def _validate_bind_ip(source_ip: str) -> tuple[int, str] | None:
+    """Parse a specific (non-unspecified) IP into (address_family, canonical_str), or None."""
+    try:
+        ip = ipaddress.ip_address(source_ip.split("%", 1)[0])
+    except ValueError:
+        return None
+    if ip.is_unspecified:
+        return None
+    af = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    return af, socket.inet_ntop(af, ip.packed)
+
+
 def check_connectivity(
     iface: str | None = None,
     source_ip: str | None = None,
@@ -420,11 +456,12 @@ def check_connectivity(
             iface = iface or info.get("name")
             source_ip = source_ip or info.get("ipv4") or info.get("ipv6")
 
-    is_v6 = bool(source_ip and ":" in source_ip)
+    validated = _validate_bind_ip(source_ip) if source_ip else None
+    is_v6 = validated is not None and validated[0] == socket.AF_INET6
     if target is None:
         target = "2606:4700:4700::1111" if is_v6 else "1.1.1.1"
 
-    if not iface or not source_ip:
+    if not iface or validated is None:
         return {
             "reachable": False,
             "latency_ms": None,
@@ -434,8 +471,8 @@ def check_connectivity(
             "error": "no active modem network interface or IP address",
         }
 
+    af, bind_ip = validated
     tcp_err: str | None = None
-    af = socket.AF_INET6 if is_v6 else socket.AF_INET
 
     try:
         with socket.socket(af, socket.SOCK_STREAM) as sock:
@@ -452,7 +489,7 @@ def check_connectivity(
                     sock.setsockopt(socket.SOL_SOCKET, so_bindtodevice, iface.encode("ascii") + b"\x00")
                 except OSError:
                     pass
-            sock.bind((source_ip, 0))
+            sock.bind((bind_ip, 0))
             t0 = time.monotonic()
             sock.connect((target, 443))
             rtt = round((time.monotonic() - t0) * 1000.0, 1)
@@ -460,7 +497,7 @@ def check_connectivity(
                 "reachable": True,
                 "latency_ms": rtt,
                 "interface": iface,
-                "source_ip": source_ip,
+                "source_ip": bind_ip,
                 "target": target,
                 "error": None,
             }
@@ -470,9 +507,9 @@ def check_connectivity(
     wait_s = str(max(1, int(round(timeout))))
     if sys.platform == "darwin":
         if is_v6:
-            cmd = ["ping6", "-c", "1", "-S", source_ip, target]
+            cmd = ["ping6", "-c", "1", "-S", bind_ip, target]
         else:
-            cmd = ["ping", "-c", "1", "-t", wait_s, "-S", source_ip, target]
+            cmd = ["ping", "-c", "1", "-t", wait_s, "-S", bind_ip, target]
     elif sys.platform.startswith("linux"):
         cmd = ["ping", "-c", "1", "-W", wait_s, "-I", iface, target]
     else:
@@ -480,7 +517,7 @@ def check_connectivity(
             "reachable": False,
             "latency_ms": None,
             "interface": iface,
-            "source_ip": source_ip,
+            "source_ip": bind_ip,
             "target": target,
             "error": tcp_err or "connectivity check unsupported on this platform",
         }
@@ -493,7 +530,7 @@ def check_connectivity(
             "reachable": True,
             "latency_ms": latency,
             "interface": iface,
-            "source_ip": source_ip,
+            "source_ip": bind_ip,
             "target": target,
             "error": None,
         }
@@ -502,7 +539,7 @@ def check_connectivity(
         "reachable": False,
         "latency_ms": None,
         "interface": iface,
-        "source_ip": source_ip,
+        "source_ip": bind_ip,
         "target": target,
         "error": tcp_err or err.strip() or "unreachable",
     }

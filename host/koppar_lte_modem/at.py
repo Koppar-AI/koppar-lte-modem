@@ -9,13 +9,67 @@ callback, whenever they arrive.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
+from dataclasses import dataclass, field
 from typing import Callable
 
 from .transport import Transport, TransportError
 
 log = logging.getLogger("koppar_lte_modem.at")
+
+
+@dataclass(frozen=True)
+class RedactedCommand:
+    """AT command whose wire payload carries secrets (e.g. APN password or SIM PIN)
+    that must never appear in debug logs, error messages, or AT history."""
+
+    wire: str = field(repr=False)
+    display: str
+
+    def __str__(self) -> str:
+        return self.display
+
+
+_RE_QICSGP_CMD = re.compile(
+    r'^(\s*AT\+QICSGP\s*=\s*[^,]+,[^,]+,(?:"[^"]*"|[^,]*),(?:"[^"]*"|[^,]*),)("[^"]*"|[^,]*)(.*)$',
+    re.IGNORECASE,
+)
+_RE_QICSGP_RSP = re.compile(
+    r'^(\s*\+QICSGP:\s*[^,]+,(?:"[^"]*"|[^,]*),(?:"[^"]*"|[^,]*),)("[^"]*"|[^,]*)(.*)$',
+    re.IGNORECASE,
+)
+_RE_CPIN_CMD = re.compile(r'^(\s*AT\+CPIN\s*=\s*)(?!\?).+$', re.IGNORECASE)
+_RE_CPWD_CMD = re.compile(r'^(\s*AT\+CPWD\s*=\s*)(?!\?).+$', re.IGNORECASE)
+_RE_CLCK_CMD = re.compile(
+    r'^(\s*AT\+CLCK\s*=\s*(?:"[^"]*"|[^,]*),[^,]+,)("[^"]*"|[^,]*)(.*)$',
+    re.IGNORECASE,
+)
+_RE_CGAUTH_CMD = re.compile(r'^(\s*AT\+CGAUTH\s*=\s*[^,]+,[^,]+,)(?!\?).+$', re.IGNORECASE)
+
+
+def redact_at(line: str) -> str:
+    """Mask credentials in known sensitive AT commands and responses before logging."""
+    m = _RE_QICSGP_CMD.match(line)
+    if m:
+        return f'{m.group(1)}"***"{m.group(3)}' if m.group(2).strip('"') else line
+    m = _RE_QICSGP_RSP.match(line)
+    if m:
+        return f'{m.group(1)}"***"{m.group(3)}' if m.group(2).strip('"') else line
+    m = _RE_CPIN_CMD.match(line)
+    if m:
+        return f'{m.group(1)}"***"'
+    m = _RE_CPWD_CMD.match(line)
+    if m:
+        return f'{m.group(1)}"***"'
+    m = _RE_CLCK_CMD.match(line)
+    if m:
+        return f'{m.group(1)}"***"{m.group(3)}' if m.group(2).strip('"') else line
+    m = _RE_CGAUTH_CMD.match(line)
+    if m:
+        return f'{m.group(1)}"***"'
+    return line
 
 
 class ATError(Exception):
@@ -78,23 +132,28 @@ class ATChannel:
     def alive(self) -> bool:
         return self._alive
 
-    def command(self, cmd: str, timeout: float = 5.0, data: str | None = None) -> list[str]:
+    def command(self, cmd: str | RedactedCommand, timeout: float = 5.0, data: str | None = None) -> list[str]:
         """Send `cmd`; return its response lines (without the final OK).
 
         With `data`, wait for the "> " prompt, then send the data and Ctrl-Z
         (AT+CMGS and friends). Raises ATError on ERROR / +CME / +CMS errors
         and on call results like NO CARRIER; ATTimeout if nothing final arrives.
         """
+        if isinstance(cmd, RedactedCommand):
+            return self._send(cmd.wire, cmd.display, timeout=timeout, data=data)
+        return self._send(cmd, redact_at(cmd), timeout=timeout, data=data)
+
+    def _send(self, wire: str, display: str, timeout: float = 5.0, data: str | None = None) -> list[str]:
         with self._lock:
             if not self._alive:
-                raise ATClosed(cmd, "AT port closed")
+                raise ATClosed(display, "AT port closed")
             with self._cv:
-                self._pending, self._lines, self._final, self._prompt = cmd, [], None, False
-            log.debug("> %s", cmd)
-            if cmd.upper().startswith("AT+QPOWD"):
+                self._pending, self._lines, self._final, self._prompt = wire, [], None, False
+            log.debug("> %s", display)
+            if wire.upper().startswith("AT+QPOWD"):
                 self._expect_disconnect = True
             try:
-                self.transport.write(cmd.encode("ascii", "replace") + b"\r")
+                self.transport.write(wire.encode("ascii", "replace") + b"\r")
                 deadline = time.monotonic() + timeout
                 if data is not None:
                     with self._cv:
@@ -107,25 +166,25 @@ class ATChannel:
                         self.transport.write(data.encode("ascii", "replace") + b"\x1a")
                     elif self._final is None:
                         self.transport.write(b"\x1b")           # cancel the prompt
-                        raise ATTimeout(cmd, "no '>' prompt")
+                        raise ATTimeout(display, "no '>' prompt")
                 with self._cv:
                     while self._final is None and self._alive:
                         left = deadline - time.monotonic()
                         if left <= 0 or not self._cv.wait(left):
                             if self._final is None:
-                                raise ATTimeout(cmd, f"no answer within {timeout:g} s", list(self._lines))
+                                raise ATTimeout(display, f"no answer within {timeout:g} s", list(self._lines))
                     if self._final is None:
-                        raise ATClosed(cmd, "AT port closed", list(self._lines))
+                        raise ATClosed(display, "AT port closed", list(self._lines))
                     final, lines = self._final, list(self._lines)
             except TransportError as e:
                 self._alive = False
-                raise ATClosed(cmd, str(e)) from e
+                raise ATClosed(display, str(e)) from e
             finally:
                 with self._cv:
                     self._pending = None
             if final == "OK":
                 return lines
-            raise ATError(cmd, final, lines)
+            raise ATError(display, final, lines)
 
     def query(self, cmd: str, prefix: str | None = None, timeout: float = 5.0) -> str | None:
         """First response line's value: query("AT+CSQ") -> "17,99"."""
@@ -195,7 +254,7 @@ class ATChannel:
                 self._line(line)
 
     def _line(self, line: str) -> None:
-        log.debug("< %s", line)
+        is_urc = True
         with self._cv:
             cmd = self._pending
             if cmd is not None:
@@ -206,11 +265,13 @@ class ATChannel:
                 if line == "OK" or line == "ERROR" or line.startswith(_ERROR_PREFIXES) or (is_call and line in _CALL_FINALS):
                     self._final = line
                     self._cv.notify_all()
-                    return
-                if not (line in _URC_EXACT or line.startswith(_URC_PREFIXES)) or _owns(cmd, line):
+                    is_urc = False
+                elif not (line in _URC_EXACT or line.startswith(_URC_PREFIXES)) or _owns(cmd, line):
                     self._lines.append(line)
-                    return
-        self._urc(line)
+                    is_urc = False
+        log.debug("< %s", redact_at(line))
+        if is_urc:
+            self._urc(line)
 
     def _urc(self, line: str) -> None:
         if self.on_urc:
